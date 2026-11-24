@@ -282,7 +282,7 @@ classes from `apps`.
 
 The same options as waybar's module.
 
-* **Controller:** `controller`, `controller-alias`.
+* **Controller:** `controller` (adapter name such as `hci0`, or its alias), `controller-alias`.
 * **Formats:** `format-on`, `format-off`, `format-disabled`, `format-connected`,
   `format-connected-battery`, `format-no-controller`, each with a matching `tooltip-format-*`
   key.

@@ -25,8 +25,16 @@ impl Bluetooth {
 
     fn update(&mut self, ui: &mut Ui, cx: &mut Cx) {
         let bt = &cx.shared.bt;
-        let alias_cfg = self.cfg_str("controller-alias").or_else(|| self.cfg_str("controller"));
-        let controller: Option<Controller> = bt.controllers.iter().find(|c| alias_cfg.as_ref().map_or(true, |a| *a == c.alias)).cloned();
+        let alias_cfg = self.cfg_str("controller-alias");
+        let name_cfg = self.cfg_str("controller");
+        let controller: Option<Controller> = bt
+            .controllers
+            .iter()
+            .find(|c| {
+                let name = c.path.rsplit('/').next().unwrap_or_default();
+                alias_cfg.as_ref().is_none_or(|a| *a == c.alias) && name_cfg.as_ref().is_none_or(|n| *n == name || *n == c.alias)
+            })
+            .cloned();
         let connected: Vec<Device> = match &controller {
             Some(c) => bt.devices.iter().filter(|d| d.connected && d.adapter == c.path).cloned().collect(),
             None => Vec::new(),
@@ -89,9 +97,9 @@ impl Bluetooth {
         }
         set(ui, &state, true);
         self.state = state.clone();
-        let controller_alias = controller.as_ref().map(|c| escape(&single_line(&c.alias))).unwrap_or_else(|| "null".into());
-        let caddr = controller.as_ref().map(|c| c.address.clone()).unwrap_or_else(|| "null".into());
-        let caddr_type = controller.as_ref().map(|c| c.address_type.clone()).unwrap_or_else(|| "null".into());
+        let controller_alias = controller.as_ref().map(|c| escape(&single_line(&c.alias))).unwrap_or_default();
+        let caddr = controller.as_ref().map(|c| c.address.clone()).unwrap_or_default();
+        let caddr_type = controller.as_ref().map(|c| c.address_type.clone()).unwrap_or_default();
         let device_alias = escape(&single_line(&focused.alias));
         let common = |icon: &str, extra: Option<&str>| -> Vec<(&'static str, Arg)> {
             let mut v: Vec<(&'static str, Arg)> = vec![
