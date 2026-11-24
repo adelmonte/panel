@@ -1,0 +1,309 @@
+// panel configuration (JSONC). Reloaded automatically when saved.
+// Module reference: see README.md in the panel source tree.
+{
+    "layer": "top",
+    "position": "bottom",
+    "height": 28,
+    "spacing": 0,
+    "reload_style_on_change": true,
+    "fixed-center": false,
+    "modules-left": [
+        "launcher",
+        "niri/workspaces",
+        "custom/separator",
+        "niri/window-buttons"
+    ],
+    "modules-center": [],
+    "modules-right": [
+        "mpris",
+        "weather",
+        "bluetooth",
+        "network",
+        "wireplumber#microphone",
+        "wireplumber",
+        "notifications",
+        "clock",
+        "battery"
+    ],
+
+    // App launcher button. Highlighted while the launcher is open (it writes "visible" to its lock file).
+    "launcher": {
+        "format": "󱃲",
+        "tooltip": false,
+        "on-click": "~/Documents/Development/launcher/target/release/launcher",
+        "state-file": "/tmp/launcher.lock",
+        "active-when": "visible"
+    },
+
+    // Workspace pies (niri).
+    "niri/workspaces": {
+        "cursor": "default",
+        "ignore_rules": [
+            {
+                "app_id": "xpad"
+            },
+            {
+                "app_id": "wpad"
+            },
+            {
+                "app_id": "launcher"
+            }
+        ],
+        "show_empty_workspace": false,
+        "icon_size": "130%"
+    },
+
+    // Spacer between workspaces and the taskbar.
+    "custom/separator": {
+        "format": " ",
+        "tooltip": false
+    },
+
+    // Taskbar (niri windows).
+    "niri/window-buttons": {
+        "cursor": "default",
+        "only_current_workspace": true,
+        "show_window_titles": true,
+        "title_fade": "right",
+        "button_alignment": "left",
+        "scroll_arrow_left": "",
+        "scroll_arrow_right": "",
+        "icon_size": 18,
+        "icon_spacing": 6,
+        "min_button_width": 10,
+        "max_button_width": 190,
+        "max_taskbar_width": 1920,
+        "fill_available_width": true,
+        "drag_hover_focus": true,
+        "drag_hover_focus_delay": 500,
+        "click_actions": {
+            "left_click_unfocused": "focus-window",
+            "left_click_focused": "maximize-column",
+            "double_click": "maximize-window-to-edges",
+            "right_click_unfocused": "menu",
+            "right_click_focused": "menu",
+            "middle_click_unfocused": "close-window",
+            "middle_click_focused": "close-window",
+            "scroll_up": "none",
+            "scroll_down": "none"
+        },
+        "multi_select_modifier": "ctrl",
+        "multi_select_menu": [
+            {
+                "label": "  Move All Up",
+                "action": "move-to-workspace-up"
+            },
+            {
+                "label": "  Move All Down",
+                "action": "move-to-workspace-down"
+            },
+            {
+                "label": "  Close All",
+                "action": "close-windows"
+            }
+        ],
+        "audio_indicator": {
+            "enabled": true,
+            "playing_icon": "󰕾 ",
+            "muted_icon": "󰖁 ",
+            "clickable": true
+        },
+        "ignore_rules": [
+            {
+                "app_id": "wpad"
+            },
+            {
+                "app_id": "simplecal"
+            },
+            {
+                "app_id": "launcher"
+            },
+            {
+                "app_id": "org.freedesktop.impl.portal.desktop.kde"
+            },
+            {
+                "app_id": "xdg-desktop-portal-tui"
+            }
+        ],
+        "notifications": {
+            "enabled": true,
+            "use_desktop_entry": true,
+            "use_fuzzy_matching": false,
+            "map_app_ids": {}
+        },
+        "context_menu": [
+            {
+                "label": "  Maximize Column",
+                "action": "maximize-column"
+            },
+            {
+                "label": "  Maximize to Edges",
+                "action": "maximize-window-to-edges"
+            },
+            {
+                "label": "  Center Column",
+                "action": "center-window"
+            },
+            {
+                "label": "󰉩  Toggle Floating",
+                "action": "toggle-window-floating"
+            },
+            {
+                "label": "  Move WS Up",
+                "action": "move-window-to-workspace-up"
+            },
+            {
+                "label": "  Move WS Down",
+                "action": "move-window-to-workspace-down"
+            },
+            {
+                "label": "  Toggle Title",
+                "action": "toggle-title"
+            },
+            {
+                "label": "  Close Window",
+                "action": "close-window"
+            }
+        ],
+        "apps": {
+            "signal": [
+                {
+                    "match": "\\([0-9]+\\)$",
+                    "class": "unread"
+                }
+            ]
+        }
+    },
+
+    // Now playing (MPRIS). Hidden unless the player is playing or paused; click focuses its window.
+    "mpris": {
+        "cursor": "default",
+        "player": "music_tui",
+        "format": "  {}",
+        "max-length": 25,
+        "focus-app-id": "music-tui",
+        "tooltip": true
+    },
+
+    // Weather from OpenWeatherMap; the API key lives in weather.key. Click (or SIGRTMIN+11) refreshes.
+    "weather": {
+        "cursor": "default",
+        "location": "London,GB",
+        "location-name": "London",
+        "units": "metric",
+        "api-key-file": "~/.config/panel/weather.key",
+        "interval": 3600,
+        "signal": 11,
+        "tooltip": true
+    },
+
+    "bluetooth": {
+        "cursor": "default",
+        "controller": "hci0",
+        "format": "",
+        "format-on": "󰂯",
+        "format-off": "󰂲",
+        "format-disabled": "󰂲",
+        "format-connected": "󰂯",
+        "tooltip-format": "{controller_alias}\t{controller_address}",
+        "tooltip-format-connected": "{controller_alias}\t{controller_address}\n\n{device_enumerate}",
+        "tooltip-format-enumerate-connected": "{device_alias}\t{device_address}",
+        "on-click": "rfkill unblock bluetooth; exec kitty --single-instance --title bluetui fish -c bluetui",
+        "on-click-right": "rfkill toggle bluetooth",
+        "interval": 5
+    },
+
+    "network": {
+        "cursor": "default",
+        "format-wifi": "{icon} ",
+        "format-ethernet": "󰈀",
+        "format-disconnected": "󰖪",
+        "format-icons": [
+            "󰤯",
+            "󰤟",
+            "󰤢",
+            "󰤥",
+            "󰤨"
+        ],
+        "tooltip-format": "{ifname}: {ipaddr}/{cidr}",
+        "tooltip-format-wifi": "{essid} ({signalStrength}%)\n{ipaddr}/{cidr}\nFrequency: {frequency}MHz",
+        "tooltip-format-ethernet": "{ifname}: {ipaddr}/{cidr}\nSpeed: {bandwidthUpBits} ↑ {bandwidthDownBits} ↓",
+        "tooltip-format-disconnected": "Disconnected",
+        "interval": 5,
+        "on-click": "exec kitty --single-instance --title impala fish -c impala"
+    },
+
+    "wireplumber#microphone": {
+        "cursor": "default",
+        "node-type": "Audio/Source",
+        "format": "<span font='10'></span>",
+        "format-muted": "<span font='10'></span> ",
+        "tooltip": true,
+        "tooltip-format": "{volume}%",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"
+    },
+
+    "wireplumber": {
+        "cursor": "default",
+        "format": "{icon}",
+        "format-icons": {
+            "default": [
+                " ",
+                " ",
+                " "
+            ]
+        },
+        "format-muted": "<span size='12pt'>󰖁</span>",
+        "on-click": "exec kitty --single-instance --title wiremix fish --c wiremix",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        "scroll-step": 1,
+        "tooltip": true,
+        "tooltip-format": "{volume}%",
+        "smooth-scrolling-threshold": 2.0,
+        "on-scroll-up": "~/Documents/Scripts/Keyboard/volume_control.sh up",
+        "on-scroll-down": "~/Documents/Scripts/Keyboard/volume_control.sh down"
+    },
+
+    // notification-daemon: left click opens the centre, right click toggles do-not-disturb.
+    "notifications": {
+        "cursor": "default",
+        "tooltip": false,
+        "format": "{icon}",
+        "format-icons": {
+            "notification": "󱅫",
+            "none": "󰂚",
+            "dnd-notification": "󱅫",
+            "dnd-none": "󰂛",
+            "inhibited-notification": "󱅫",
+            "inhibited-none": "󰂚",
+            "dnd-inhibited-notification": "󱅫",
+            "dnd-inhibited-none": "󰂛"
+        }
+    },
+
+    // Clock. Click toggles simplecal; the clock stays highlighted while its window is open.
+    "clock": {
+        "cursor": "default",
+        "format": "{:%a %m/%d · %R %Z}",
+        "timezone": "Europe/London",
+        "tooltip": false,
+        "on-click": "simplecal",
+        "on-click-right": "simplecal",
+        "active-app-id": "simplecal"
+    },
+
+    // Battery: colour runs red → yellow → white with charge, bold while plugged in. Click refreshes;
+    // scrolling changes the backlight.
+    "battery": {
+        "cursor": "default",
+        "format": "<span weight='{weight}' foreground='{color}'>{capacity}% {icon}</span> ",
+        "format-icons": {
+            "charging": "󱐋",
+            "plugged": "󰚥",
+            "discharging": ""
+        },
+        "smooth-scrolling-threshold": 2.0,
+        "on-scroll-up": "~/Documents/Scripts/Keyboard/brightness_control.sh up",
+        "on-scroll-down": "~/Documents/Scripts/Keyboard/brightness_control.sh down"
+    }
+}
