@@ -239,6 +239,12 @@ tooltip label {
 }
 
 /* ─── Context Menu ────────────────────────────────────────────────────── */
+/* The popup's frame: no shadow, so the menu sits cleanly on the bar edge */
+window.popup decoration {
+    border-radius: 8px;
+    box-shadow: none;
+}
+
 menu {
     background-color: rgba(59, 66, 82, 0.95);
     color: #ffffff;

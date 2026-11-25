@@ -830,14 +830,15 @@ impl App {
     fn popup_size(&mut self, ui: &mut Ui) -> (u32, u32) {
         let now = Instant::now();
         let (w, h) = ui.natural_size(&mut self.te, now);
-        let root_style = ui.node(ui.root).style.clone();
-        let mut inset = shadow_extents(&root_style);
-        for c in ui.node(ui.root).children.clone() {
-            if ui.node(c).tag == "decoration" {
-                let e = shadow_extents(&ui.node(c).style.clone());
-                for i in 0..4 {
-                    inset[i] = inset[i].max(e[i]);
-                }
+        // Like GTK, a node's margin is the room its shadow draws into; only the overflow needs extra inset.
+        let mut inset = [0.0f32; 4];
+        let root = ui.root;
+        let decorations = ui.node(root).children.iter().copied().filter(|&c| ui.node(c).tag == "decoration");
+        for n in std::iter::once(root).chain(decorations.collect::<Vec<_>>()) {
+            let style = &ui.node(n).style;
+            let e = shadow_extents(style);
+            for i in 0..4 {
+                inset[i] = inset[i].max(e[i] - style.margin[i]);
             }
         }
         ui.root_inset = inset;
@@ -898,16 +899,30 @@ impl App {
             nodes.push((mi, it.id));
         }
         let (pw, ph) = self.popup_size(&mut ui);
-        let inset = ui.root_inset;
+        ui.width = pw as f32;
+        ui.height = ph as f32;
+        ui.layout(&mut self.te, Instant::now());
+        // The visible frame: the decoration's border box; the rest of the surface is shadow.
+        let m = ui.node(deco).style.margin;
+        let d = ui.alloc(deco);
+        let (left, top) = ((d.x + m[3]).round() as i32, (d.y + m[0]).round() as i32);
+        let bottom = (ph as f32 - (d.y + d.h - m[2])).round() as i32;
+        let bar_h = self.bars[bi].surf.as_ref().map_or(0, |s| s.height) as i32;
+        let on_bottom = self.bars[bi].cfg.get("position").and_then(Value::as_str) == Some("bottom");
         let Ok(pos) = XdgPositioner::new(&self.globals.xdg_shell) else { return };
         pos.set_size(pw as i32, ph as i32);
-        pos.set_anchor_rect(pointer.0 as i32, pointer.1 as i32, 1, 1);
-        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
-        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
-        pos.set_offset(-(inset[3] as i32), -(inset[0] as i32));
-        pos.set_constraint_adjustment(
-            xdg_positioner::ConstraintAdjustment::FlipY | xdg_positioner::ConstraintAdjustment::SlideX | xdg_positioner::ConstraintAdjustment::SlideY,
-        );
+        // Attach the frame to the bar's inner edge at the pointer's x.
+        pos.set_anchor_rect(pointer.0 as i32, 0, 1, bar_h.max(1));
+        if on_bottom {
+            pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+            pos.set_gravity(xdg_positioner::Gravity::TopRight);
+            pos.set_offset(-left, bottom);
+        } else {
+            pos.set_anchor(xdg_positioner::Anchor::BottomLeft);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            pos.set_offset(-left, -top);
+        }
+        pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX | xdg_positioner::ConstraintAdjustment::SlideY);
         ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
         ls.commit();
         let Some(p) = self.make_popup(&pos, &ls, &mut ui, pw, ph, bar_id) else { return };

@@ -4,6 +4,14 @@ use crate::css::parse::Sheet;
 use crate::css::style::{Engine, FontDefaults, ORIGIN_APP, ORIGIN_THEME, ORIGIN_USER};
 use crate::icons::gtk_setting;
 
+// GTK themes give menus a margin meant for their own popup windows; here it would leave a gap between the
+// menu and the decoration's frame and shadow.
+const POPUP_MENU_CSS: &str = "
+    window.popup decoration menu {
+        margin: 0;
+    }
+";
+
 const WORKSPACE_DRAG_CSS: &str = "
     .workspace-button.dragging {
         opacity: 0.6;
@@ -94,6 +102,7 @@ pub fn build(style: &Path) -> Theme {
         None => tracing::info!(theme = theme_name, "GTK theme not found, using built-in defaults"),
     }
     engine.add_sheet(ORIGIN_APP, Sheet::parse(WORKSPACE_DRAG_CSS, None), 0);
+    engine.add_sheet(ORIGIN_APP, Sheet::parse(POPUP_MENU_CSS, None), 0);
     engine.add_sheet(ORIGIN_APP, Sheet::parse(crate::modules::window_buttons::STYLES, None), crate::modules::window_buttons::SCOPE);
     let user_gtk = crate::config::config_home().join("gtk-3.0/gtk.css");
     if user_gtk.is_file() {

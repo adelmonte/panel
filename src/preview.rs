@@ -141,6 +141,9 @@ pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale:
         let r = s.blur + s.spread;
         inset = [inset[0].max(r - s.y), inset[1].max(r + s.x), inset[2].max(r + s.y), inset[3].max(r - s.x)];
     }
+    for i in 0..4 {
+        inset[i] -= deco_style.margin[i];
+    }
     menu.root_inset = inset.map(|v| v.max(0.0).ceil());
     let (w, h) = menu.natural_size(&mut te, Instant::now());
     menu.width = (w + menu.root_inset[1] + menu.root_inset[3]).ceil();
