@@ -198,7 +198,7 @@ fn fetch(s: &Settings) -> Result<Report, String> {
     }
     tool += "\n";
     let line = |r: &[String]| r.iter().zip(&colw).map(|(c, w)| vcenter(c, *w)).collect::<String>();
-    tool += &format!("<tt>{}</tt>\n{}\n<tt>{}</tt>", line(&row1), line(&row2), line(&row3));
+    tool += &format!("{}\n{}\n{}", line(&row1), line(&row2), line(&row3));
     Ok(Report { temp, icon, tooltip: tool })
 }
 
