@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::subscribe::InterestMaskSet;
@@ -32,17 +32,16 @@ pub struct PulseState {
     pub connected: bool,
     pub sink: Option<Node>,
     pub source: Option<Node>,
+    /// Active port name and form factor of the default sink, lower case.
+    pub sink_port: String,
     pub by_pid: HashMap<u32, Vec<SinkInput>>,
     pub by_name: HashMap<String, Vec<SinkInput>>,
 }
 
-pub enum Command {}
-
 #[derive(Default)]
 struct Scratch {
-    default_sink: Option<String>,
-    default_source: Option<String>,
     sink: Option<Node>,
+    sink_port: String,
     source: Option<Node>,
     clients: HashMap<u32, u32>,
     inputs: Vec<(u32, Option<u32>, Option<u32>, bool)>,
@@ -55,11 +54,15 @@ pub fn start(tx: Sender) {
         .spawn(move || {
             let mut backoff = 1u64;
             loop {
+                let started = Instant::now();
                 match run(&tx) {
                     Ok(()) => return,
                     Err(e) => {
                         if tx.send(Msg::Pulse(PulseState::default())).is_err() {
                             return;
+                        }
+                        if started.elapsed() > Duration::from_secs(60) {
+                            backoff = 1;
                         }
                         tracing::warn!(e, backoff, "PulseAudio connection lost, reconnecting");
                         std::thread::sleep(Duration::from_secs(backoff));
@@ -121,22 +124,16 @@ fn run(tx: &Sender) -> Result<(), &'static str> {
                 let sink = info.default_sink_name.as_ref().map(|s| s.to_string());
                 let source = info.default_source_name.as_ref().map(|s| s.to_string());
                 let intro = c2.borrow().introspect();
-                {
-                    let mut sc = s.borrow_mut();
-                    sc.default_sink = sink.clone();
-                    sc.default_source = source.clone();
-                }
                 if let Some(name) = sink {
                     s.borrow_mut().pending += 1;
                     let s2 = s.clone();
                     intro.get_sink_info_by_name(&name, move |r| match r {
                         ListResult::Item(i) => {
-                            s2.borrow_mut().sink = Some(node_from(
-                                i.name.as_deref().unwrap_or(""),
-                                i.description.as_deref(),
-                                i.volume.avg(),
-                                i.mute,
-                            ))
+                            let mut sc = s2.borrow_mut();
+                            sc.sink = Some(node_from(i.name.as_deref().unwrap_or(""), i.description.as_deref(), i.volume.avg(), i.mute));
+                            let port = i.active_port.as_ref().and_then(|p| p.name.as_deref()).unwrap_or("");
+                            let form = i.proplist.get_str(properties::DEVICE_FORM_FACTOR).unwrap_or_default();
+                            sc.sink_port = format!("{port}{form}").to_lowercase();
                         }
                         _ => s2.borrow_mut().pending -= 1,
                     });
@@ -178,10 +175,8 @@ fn run(tx: &Sender) -> Result<(), &'static str> {
                     if info.corked {
                         return;
                     }
-                    if let Some(role) = info.proplist.get_str(properties::MEDIA_ROLE) {
-                        if matches!(role.trim(), "event" | "a11y") {
-                            return;
-                        }
+                    if info.proplist.get_str(properties::MEDIA_ROLE).is_some_and(|r| matches!(r.trim(), "event" | "a11y")) {
+                        return;
                     }
                     let pid = info.proplist.get_str(properties::APPLICATION_PROCESS_ID).and_then(|s| s.trim().parse::<u32>().ok());
                     s.borrow_mut().inputs.push((info.index, pid, info.client, info.mute));
@@ -192,10 +187,7 @@ fn run(tx: &Sender) -> Result<(), &'static str> {
         if in_flight && scratch.borrow().pending <= 0 {
             in_flight = false;
             let sc = std::mem::take(&mut *scratch.borrow_mut());
-            let mut st = PulseState { connected: true, sink: sc.sink, source: sc.source, ..Default::default() };
-            if sc.default_sink.is_none() {
-                st.sink = None;
-            }
+            let mut st = PulseState { connected: true, sink: sc.sink, source: sc.source, sink_port: sc.sink_port, ..Default::default() };
             for (index, pid, client, muted) in sc.inputs {
                 let Some(pid) = pid.or_else(|| client.and_then(|c| sc.clients.get(&c).copied())) else { continue };
                 let input = SinkInput { index, muted };

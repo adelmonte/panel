@@ -1,12 +1,12 @@
 use std::any::Any;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ToSpan, ZonedDateTime as Zoned};
 use serde_json::Value;
 
-use super::base::LabelBase;
+use super::base::{LabelBase, UserEvent};
 use super::{Cx, Module, Msg, PEv, Sender};
 use crate::format::{format, Arg};
 use crate::markup::escape;
@@ -18,6 +18,7 @@ pub struct Weather {
     base: LabelBase,
     tx: Sender,
     wake: Option<mpsc::Sender<()>>,
+    last: Option<Report>,
 }
 
 struct Report {
@@ -104,20 +105,38 @@ fn is_rain(c: &str) -> bool {
     c.contains("Rain") || c.contains("Drizzle") || c.contains("Thunderstorm")
 }
 
+/// Percent-encodes a query value.
+fn encode(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~,".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Fetches JSON; error statuses still return their body, which carries OpenWeatherMap's message.
 fn get_json(url: &str) -> Result<Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
     let body = agent.get(url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
     serde_json::from_str(&body).map_err(|e| e.to_string())
 }
 
 fn fetch(s: &Settings) -> Result<Report, String> {
-    let q = |v: &str| v.replace(' ', "%20");
     let base = "http://api.openweathermap.org/data/2.5";
-    let args = format!("q={}&appid={}&units={}", q(&s.location), q(&s.api_key), q(&s.units));
+    let args = format!("q={}&appid={}&units={}", encode(&s.location), encode(&s.api_key), encode(&s.units));
+    let error = |v: &Value| v.get("message").and_then(Value::as_str).unwrap_or("bad response").to_string();
     let cur = get_json(&format!("{base}/weather?{args}"))?;
-    let fc = get_json(&format!("{base}/forecast?{args}"))?;
     if cur.get("main").is_none() {
-        return Err(cur.get("message").and_then(Value::as_str).unwrap_or("bad response").to_string());
+        return Err(error(&cur));
+    }
+    let fc = get_json(&format!("{base}/forecast?{args}"))?;
+    if fc.get("list").is_none() {
+        return Err(error(&fc));
     }
     let f = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_f64).unwrap_or(0.0);
     let st = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
@@ -151,8 +170,12 @@ fn fetch(s: &Settings) -> Result<Report, String> {
     }
 
     let jq_round = |v: f64| v.round() as i64;
+    let local_date = |i: &Value| {
+        let dt = i.get("dt").and_then(Value::as_i64)?;
+        Some(Timestamp::from_second(dt).ok()?.to_zoned_datetime(city_tz.clone()).strftime("%Y-%m-%d").to_string())
+    };
     let daily = |date: &str| -> (Option<i64>, Option<i64>, String) {
-        let items: Vec<&Value> = list.iter().filter(|i| i.get("dt_txt").and_then(Value::as_str).is_some_and(|t| t.contains(date))).collect();
+        let items: Vec<&Value> = list.iter().filter(|i| local_date(i).as_deref() == Some(date)).collect();
         if items.is_empty() {
             return (None, None, "Clear".into());
         }
@@ -162,7 +185,7 @@ fn fetch(s: &Settings) -> Result<Report, String> {
         (Some(jq_round(max)), Some(jq_round(min)), cond)
     };
 
-    let today = Zoned::now();
+    let today = Zoned::now().with_time_zone(city_tz.clone());
     let mut days = Vec::new();
     for i in 0..5i64 {
         let d = today.checked_add(i.days()).map_err(|e| e.to_string())?;
@@ -205,17 +228,17 @@ fn fetch(s: &Settings) -> Result<Report, String> {
 impl Weather {
     pub fn new(name: &str, cfg: Value, tx: Sender) -> Weather {
         let base = LabelBase::new(name, "weather", cfg, "{temp}° {icon} ");
-        Weather { id: super::next_id(), base, tx, wake: None }
+        Weather { id: super::next_id(), base, tx, wake: None, last: None }
     }
 
     fn settings(&self) -> Settings {
         let c = &self.base.cfg;
         let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let mut api_key = s("api-key");
-        if api_key.is_empty() {
-            if let Some(p) = c.get("api-key-file").and_then(Value::as_str) {
-                api_key = std::fs::read_to_string(crate::config::expand_path(p)).map(|k| k.trim().to_string()).unwrap_or_default();
-            }
+        if api_key.is_empty()
+            && let Some(p) = c.get("api-key-file").and_then(Value::as_str)
+        {
+            api_key = std::fs::read_to_string(crate::config::expand_path(p)).map(|k| k.trim().to_string()).unwrap_or_default();
         }
         let location = s("location");
         let location_name = c.get("location-name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| location.clone());
@@ -249,18 +272,27 @@ impl Weather {
                         }
                         Err(e) => {
                             failures += 1;
-                            if failures == 1 || failures % 20 == 0 {
+                            if failures == 1 || failures.is_multiple_of(20) {
                                 tracing::warn!(e, "weather: fetch failed, retrying");
                             }
                             Duration::from_secs(if failures < 12 { 5 } else { 60 }).min(interval)
                         }
                     };
-                    match wrx.recv_timeout(wait) {
-                        Ok(()) => {
-                            while wrx.try_recv().is_ok() {}
+                    // Wait by the wall clock in slices, since timeouts do not advance during suspend.
+                    let due = SystemTime::now() + wait;
+                    loop {
+                        let left = due.duration_since(SystemTime::now()).unwrap_or_default();
+                        if left.is_zero() {
+                            break;
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        match wrx.recv_timeout(left.min(Duration::from_secs(60))) {
+                            Ok(()) => {
+                                while wrx.try_recv().is_ok() {}
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
                     }
                 }
             })
@@ -271,6 +303,15 @@ impl Weather {
         if let Some(w) = &self.wake {
             let _ = w.send(());
         }
+    }
+
+    fn render(&self, ui: &mut Ui) {
+        let Some(r) = &self.last else { return };
+        let named = [("temp", Arg::Int(r.temp)), ("icon", Arg::from(r.icon.as_str()))];
+        let text = format(&self.base.format, Some(&Arg::Int(r.temp)), &named);
+        self.base.set_markup(ui, &text);
+        self.base.set_tooltip(ui, Some(r.tooltip.clone()));
+        self.base.set_visible(ui, true);
     }
 }
 
@@ -288,28 +329,25 @@ impl Module for Weather {
 
     fn message(&mut self, ui: &mut Ui, msg: Box<dyn Any + Send>, _cx: &mut Cx) {
         let Ok(r) = msg.downcast::<Report>() else { return };
-        let named = [("temp", Arg::Int(r.temp)), ("icon", Arg::from(r.icon.as_str()))];
-        let text = format(&self.base.format, Some(&Arg::Int(r.temp)), &named);
-        self.base.set_markup(ui, &text);
-        self.base.set_tooltip(ui, Some(r.tooltip.clone()));
-        self.base.set_visible(ui, true);
+        self.last = Some(*r);
+        self.render(ui);
     }
 
     fn broadcast(&mut self, _ui: &mut Ui, msg: &Msg, _cx: &mut Cx) {
-        if let Msg::Signal(sig) = msg {
-            if self.base.cfg.get("signal").and_then(Value::as_i64).is_some_and(|n| *sig == libc::SIGRTMIN() + n as i32) {
-                self.refresh();
-            }
+        if let Msg::Signal(sig) = msg
+            && self.base.matches_signal(*sig)
+        {
+            self.refresh();
         }
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        if let PEv::Press { button, .. } = ev {
-            if button.number() == 1 && self.base.cfg.get("on-click").is_none() {
-                self.refresh();
-            }
+        if self.base.unbound_press(ev, 1) {
+            self.refresh();
         }
-        self.base.handle_pointer(ui, ev, cx);
+        if let Some(UserEvent::Click) = self.base.handle_pointer(ui, ev, cx) {
+            self.render(ui);
+        }
     }
 
     fn shutdown(&mut self) {

@@ -41,48 +41,24 @@ fn find_theme_css(name: &str, dark: bool) -> Option<PathBuf> {
     None
 }
 
-/// Parses "Family Name [Style...] Size" like Pango font descriptions.
+/// The default font from `gtk-font-name`, a Pango font description such as "Sans Bold 10".
 pub fn font_defaults() -> FontDefaults {
     let desc = gtk_setting("gtk-font-name").unwrap_or_else(|| "Sans 10".into());
-    let mut words: Vec<&str> = desc.split_whitespace().collect();
-    let mut size = 10.0f32;
-    if let Some(last) = words.last() {
-        if let Ok(v) = last.trim_end_matches("px").parse::<f32>() {
-            size = if last.ends_with("px") { v * 0.75 } else { v };
-            words.pop();
-        }
-    }
-    let mut weight = 400u16;
-    let styles = [
-        ("Thin", 100),
-        ("Ultra-Light", 200),
-        ("Extra-Light", 200),
-        ("Light", 300),
-        ("Semi-Light", 350),
-        ("Book", 380),
-        ("Regular", 400),
-        ("Medium", 500),
-        ("Semi-Bold", 600),
-        ("Bold", 700),
-        ("Ultra-Bold", 800),
-        ("Heavy", 900),
-    ];
-    while let Some(last) = words.last() {
-        match styles.iter().find(|(n, _)| n.eq_ignore_ascii_case(last)) {
-            Some((_, w)) if words.len() > 1 => {
-                weight = *w;
-                words.pop();
-            }
-            _ => break,
-        }
-    }
-    FontDefaults { family: vec![words.join(" ")], size: size * 96.0 / 72.0, weight }
+    let mut a = crate::markup::SpanAttrs::default();
+    crate::markup::apply_font_desc(&mut a, &desc);
+    let size = match a.size.last() {
+        Some(crate::markup::Size::Px(px)) => *px,
+        _ => 10.0 * 96.0 / 72.0,
+    };
+    FontDefaults { family: vec![a.family.unwrap_or_else(|| "Sans".into())], size, weight: a.weight.unwrap_or(400) }
 }
 
 pub struct Theme {
     pub engine: Engine,
     /// Files whose changes should trigger a style reload.
     pub watched: Vec<PathBuf>,
+    /// Problems with the user's stylesheet, for the config-problems notification.
+    pub problems: Vec<String>,
 }
 
 pub fn build(style: &Path) -> Theme {
@@ -105,21 +81,30 @@ pub fn build(style: &Path) -> Theme {
     engine.add_sheet(ORIGIN_APP, Sheet::parse(POPUP_MENU_CSS, None), 0);
     engine.add_sheet(ORIGIN_APP, Sheet::parse(crate::modules::window_buttons::STYLES, None), crate::modules::window_buttons::SCOPE);
     let user_gtk = crate::config::config_home().join("gtk-3.0/gtk.css");
-    if user_gtk.is_file() {
-        if let Ok(s) = Sheet::load_file(&user_gtk) {
+    if user_gtk.is_file()
+        && let Ok(s) = Sheet::load_file(&user_gtk) {
             engine.add_sheet(ORIGIN_USER, s, 0);
         }
-    }
-    match Sheet::load_file(style) {
-        Ok(s) => {
-            watched.extend(s.imported_files.iter().cloned());
-            engine.add_sheet(ORIGIN_USER, s, 0);
+    let mut problems = Vec::new();
+    if style.exists() {
+        match Sheet::load_file(style) {
+            Ok(s) => {
+                watched.extend(s.imported_files.iter().cloned());
+                problems.extend(s.errors.iter().cloned());
+                engine.add_sheet(ORIGIN_USER, s, 0);
+            }
+            Err(e) => {
+                tracing::error!(e, "failed to load style");
+                problems.push(e);
+            }
         }
-        Err(e) => tracing::error!(e, "failed to load style"),
+    } else {
+        tracing::info!(style = %style.display(), "no stylesheet, using the built-in default");
+        engine.add_sheet(ORIGIN_USER, Sheet::parse(crate::config::DEFAULT_STYLE, None), 0);
     }
     if watched.is_empty() {
         watched.push(style.to_path_buf());
     }
     engine.font_defaults = Some(font_defaults());
-    Theme { engine, watched }
+    Theme { engine, watched, problems }
 }

@@ -111,10 +111,7 @@ fn box_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, lo: usize, hi: usize) {
     let size = (lo + hi + 1) as u32;
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
-        let mut sum: u32 = 0;
-        for x in 0..=hi.min(w - 1) {
-            sum += row[x] as u32;
-        }
+        let mut sum: u32 = row[..=hi.min(w - 1)].iter().map(|v| *v as u32).sum();
         for x in 0..w {
             dst[y * w + x] = (sum / size) as u8;
             let add = x + hi + 1;
@@ -182,14 +179,10 @@ fn draw_blurred_shape(
     clip: Option<&Mask>,
 ) {
     let pad = (sigma * 3.0).ceil() + 2.0;
-    let area = match hole {
-        Some(_) => shape,
-        None => shape,
-    };
-    let ox = (area.x - pad).floor();
-    let oy = (area.y - pad).floor();
-    let w = (area.w + pad * 2.0).ceil() as u32 + 1;
-    let h = (area.h + pad * 2.0).ceil() as u32 + 1;
+    let ox = (shape.x - pad).floor();
+    let oy = (shape.y - pad).floor();
+    let w = (shape.w + pad * 2.0).ceil() as u32 + 1;
+    let h = (shape.h + pad * 2.0).ceil() as u32 + 1;
     if w == 0 || h == 0 || w > 16384 || h > 16384 {
         return;
     }
@@ -277,8 +270,8 @@ fn gradient_shader(g: &Gradient, area: R) -> Option<Shader<'static>> {
                 e += 1;
             }
             let (a, b) = (positions[s].unwrap(), positions[e].unwrap());
-            for k in s + 1..e {
-                positions[k] = Some(a + (b - a) * (k - s) as f32 / (e - s) as f32);
+            for (k, p) in positions.iter_mut().enumerate().take(e).skip(s + 1) {
+                *p = Some(a + (b - a) * (k - s) as f32 / (e - s) as f32);
             }
             i = e;
         }
@@ -343,11 +336,7 @@ pub fn draw_background(target: &mut Pixmap, style: &Style, bg_color: Rgba, borde
         let tx = r.x + (r.w - tw) * pos.fx + pos.px * s;
         let ty = r.y + (r.h - th) * pos.fy + pos.py * s;
         let rep = rep.unwrap_or(crate::css::value::BgRepeat { x: true, y: true });
-        let tile = R::new(tx, ty, tw, th);
-        let Some(shader) = gradient_shader(g, tile) else { continue };
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        paint.anti_alias = false;
+        let mut paint = Paint { anti_alias: false, ..Default::default() };
         let xs: Vec<f32> = if rep.x {
             let mut v = Vec::new();
             let mut x = tx - ((tx - r.x) / tw).ceil() * tw;
@@ -458,7 +447,7 @@ pub fn draw_border(target: &mut Pixmap, style: &Style, border_box: R, s: f32) {
 }
 
 /// Draws a text pixmap (rendered with `pad` pixels of padding) with CSS text shadows.
-pub fn draw_text(target: &mut Pixmap, text: &Pixmap, pad: u32, dev_x: f32, dev_y: f32, shadows: &[Shadow], s: f32, clip: Option<&Mask>, opacity: f32) {
+pub fn draw_text(target: &mut Pixmap, text: &Pixmap, pad: u32, dev_x: f32, dev_y: f32, shadows: &[Shadow], s: f32) {
     let x = (dev_x - pad as f32).round() as i32;
     let y = (dev_y - pad as f32).round() as i32;
     for sh in shadows.iter().rev() {
@@ -467,29 +456,21 @@ pub fn draw_text(target: &mut Pixmap, text: &Pixmap, pad: u32, dev_x: f32, dev_y
         }
         let mut alpha: Vec<u8> = text.data().chunks_exact(4).map(|p| p[3]).collect();
         blur_alpha(&mut alpha, text.width() as usize, text.height() as usize, sh.blur * s / 2.0);
-        if let Some(col) = colorize(&alpha, text.width(), text.height(), sh.color.with_alpha_mul(opacity)) {
-            target.draw_pixmap(
-                x + (sh.x * s).round() as i32,
-                y + (sh.y * s).round() as i32,
-                col.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                clip,
-            );
+        if let Some(col) = colorize(&alpha, text.width(), text.height(), sh.color) {
+            target.draw_pixmap(x + (sh.x * s).round() as i32, y + (sh.y * s).round() as i32, col.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
-    let paint = PixmapPaint { opacity, ..Default::default() };
-    target.draw_pixmap(x, y, text.as_ref(), &paint, Transform::identity(), clip);
+    target.draw_pixmap(x, y, text.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 }
 
-pub fn draw_image(target: &mut Pixmap, img: &Pixmap, dest: R, opacity: f32, dim: bool) {
+pub fn draw_image(target: &mut Pixmap, img: &Pixmap, dest: R, dim: bool) {
     if img.width() == 0 || img.height() == 0 {
         return;
     }
     let sx = dest.w / img.width() as f32;
     let sy = dest.h / img.height() as f32;
     let paint = PixmapPaint {
-        opacity: if dim { opacity * 0.5 } else { opacity },
+        opacity: if dim { 0.5 } else { 1.0 },
         quality: if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
             tiny_skia::FilterQuality::Nearest
         } else {
@@ -500,7 +481,7 @@ pub fn draw_image(target: &mut Pixmap, img: &Pixmap, dest: R, opacity: f32, dim:
     target.draw_pixmap(0, 0, img.as_ref(), &paint, Transform::from_row(sx, 0.0, 0.0, sy, dest.x, dest.y), None);
 }
 
-/// Multiplies the alpha of every pixel to the right (or left) of `start` by a linear ramp.
+/// Multiplies every pixel in columns `x0..x1` by a linear ramp, fading towards `x1` (or towards `x0`).
 pub fn fade_region(pm: &mut Pixmap, x0: i32, x1: i32, y0: i32, y1: i32, fade_right: bool) {
     let w = pm.width() as i32;
     let h = pm.height() as i32;

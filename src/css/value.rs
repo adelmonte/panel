@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::parse::{split_commas_pub, trim_ws, Tok};
+use super::parse::{split_commas, trim_ws, Tok};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rgba {
@@ -47,6 +47,9 @@ impl Rgba {
 
     pub fn parse_hex(s: &str) -> Option<Rgba> {
         let s = s.trim_start_matches('#');
+        if !s.is_ascii() {
+            return None;
+        }
         let h = |i: usize, l: usize| u8::from_str_radix(&s[i..i + l], 16).ok();
         let (r, g, b, a) = match s.len() {
             3 => (h(0, 1)? * 17, h(1, 1)? * 17, h(2, 1)? * 17, 255),
@@ -197,23 +200,10 @@ pub fn parse_color_at(toks: &[Tok], i: &mut usize, ctx: &Ctx) -> Option<Rgba> {
         }
         Tok::Func(f) => {
             let start = *i;
-            let mut depth = 1;
-            while *i < toks.len() {
-                match &toks[*i] {
-                    Tok::Func(_) => depth += 1,
-                    Tok::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                *i += 1;
-            }
+            *i = closing_paren(toks, start);
             let inner = &toks[start..*i];
             *i += 1;
-            let args = split_commas_pub(inner);
+            let args = split_commas(inner);
             let col = |idx: usize| args.get(idx).and_then(|a| parse_color(a, ctx));
             match f.as_str() {
                 "rgb" | "rgba" => {
@@ -358,7 +348,7 @@ pub fn parse_shadows(toks: &[Tok], ctx: &Ctx) -> Option<Vec<Shadow>> {
         return Some(Vec::new());
     }
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let mut inset = false;
         let mut lens = Vec::new();
         let mut color = None;
@@ -408,10 +398,10 @@ pub enum BgImage {
 
 pub fn parse_bg_images(toks: &[Tok], ctx: &Ctx) -> Option<Vec<BgImage>> {
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         match part.first() {
             Some(Tok::Ident(n)) if n == "none" => out.push(BgImage::None),
-            Some(Tok::Func(f)) if f == "linear-gradient" || f == "repeating-linear-gradient" || f == "-gtk-gradient" => {
+            Some(Tok::Func(f)) if f == "linear-gradient" || f == "repeating-linear-gradient" => {
                 let inner = &part[1..part.len().saturating_sub(1)];
                 out.push(BgImage::Linear(parse_linear_gradient(inner, f.starts_with("repeating"), ctx)?));
             }
@@ -423,7 +413,7 @@ pub fn parse_bg_images(toks: &[Tok], ctx: &Ctx) -> Option<Vec<BgImage>> {
 }
 
 fn parse_linear_gradient(inner: &[Tok], repeating: bool, ctx: &Ctx) -> Option<Gradient> {
-    let args = split_commas_pub(inner);
+    let args = split_commas(inner);
     let mut angle = 180.0;
     let mut start = 0;
     if let Some(first) = args.first() {
@@ -496,7 +486,7 @@ pub enum BgSize {
 
 pub fn parse_bg_sizes(toks: &[Tok], ctx: &Ctx) -> Option<Vec<BgSize>> {
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let items: Vec<&Tok> = part.iter().filter(|t| **t != Tok::Ws).collect();
         let one = |t: &Tok| -> Option<BgSizeLen> {
             match t {
@@ -527,7 +517,7 @@ pub struct BgPos {
 
 pub fn parse_bg_positions(toks: &[Tok], ctx: &Ctx) -> Option<Vec<BgPos>> {
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let items: Vec<&Tok> = part.iter().filter(|t| **t != Tok::Ws).collect();
         let mut x: Option<(f32, f32)> = None;
         let mut y: Option<(f32, f32)> = None;
@@ -568,7 +558,7 @@ pub struct BgRepeat {
 
 pub fn parse_bg_repeats(toks: &[Tok]) -> Option<Vec<BgRepeat>> {
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let names: Vec<&str> = part
             .iter()
             .filter_map(|t| match t {
@@ -686,6 +676,24 @@ pub struct Transition {
     pub timing: Timing,
 }
 
+/// Index of the `)` closing a function whose arguments start at `start`, or `toks.len()`.
+fn closing_paren(toks: &[Tok], start: usize) -> usize {
+    let mut depth = 1;
+    for (i, t) in toks.iter().enumerate().skip(start) {
+        match t {
+            Tok::Func(_) => depth += 1,
+            Tok::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
 /// Splits a comma list into items, each a list of top level tokens where a function call
 /// is a single item holding its argument tokens.
 fn items(part: &[Tok]) -> Vec<(Tok, Vec<Tok>)> {
@@ -699,20 +707,7 @@ fn items(part: &[Tok]) -> Vec<(Tok, Vec<Tok>)> {
         }
         if let Tok::Func(_) = t {
             let s = i;
-            let mut depth = 1;
-            while i < part.len() {
-                match &part[i] {
-                    Tok::Func(_) => depth += 1,
-                    Tok::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
+            i = closing_paren(part, s);
             let args = part[s..i.min(part.len())].to_vec();
             i += 1;
             out.push((t.clone(), args));
@@ -729,7 +724,7 @@ pub fn parse_transitions(toks: &[Tok]) -> Option<Vec<Transition>> {
         return Some(Vec::new());
     }
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let mut tr = Transition { property: "all".into(), duration: 0.0, delay: 0.0, timing: Timing::Bezier(0.25, 0.1, 0.25, 1.0) };
         let mut got_dur = false;
         for (t, args) in items(&part) {
@@ -767,7 +762,7 @@ pub fn parse_animations(toks: &[Tok]) -> Option<Vec<Animation>> {
         return Some(Vec::new());
     }
     let mut out = Vec::new();
-    for part in split_commas_pub(toks) {
+    for part in split_commas(toks) {
         let mut a = Animation {
             name: String::new(),
             duration: 0.0,

@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -7,7 +7,8 @@ use serde_json::Value;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::MatchRule;
 
-use super::base::LabelBase;
+use super::DbusStop;
+use super::base::{LabelBase, UserEvent};
 use super::{Cx, Module, Msg, PEv, Sender};
 use crate::format::{format, get_icon, Arg};
 use crate::ui::{NodeId, Ui};
@@ -21,7 +22,8 @@ pub struct Notifications {
     id: u64,
     base: LabelBase,
     tx: Sender,
-    stop: Arc<Mutex<bool>>,
+    stop: Arc<DbusStop>,
+    last: Option<State>,
 }
 
 #[derive(Deserialize, Default, Clone, PartialEq)]
@@ -49,69 +51,76 @@ fn call(method: &'static str) {
     });
 }
 
+/// Sends the daemon's state whenever it changes, until the connection closes.
+fn watch(conn: &Connection, id: u64, tx: &Sender, stop: &Arc<DbusStop>) {
+    let send = {
+        let (tx, stop) = (tx.clone(), stop.clone());
+        move |s: Option<State>| !stop.is_set() && tx.send(Msg::Module(id, Box::new(s))).is_ok()
+    };
+    if !send(current(conn)) {
+        return;
+    }
+    let owner = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus")
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.arg(0, NAME))
+        .map(|b| b.build());
+    let changed = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(NAME)
+        .and_then(|b| b.member("StateChanged"))
+        .map(|b| b.build());
+    let (Ok(owner), Ok(changed)) = (owner, changed) else { return };
+    {
+        let (conn, send) = (conn.clone(), send.clone());
+        std::thread::spawn(move || {
+            if let Ok(it) = MessageIterator::for_match_rule(owner, &conn, None) {
+                for _ in it {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !send(current(&conn)) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    if let Ok(it) = MessageIterator::for_match_rule(changed, conn, None) {
+        for m in it.flatten() {
+            let s = m.body().deserialize::<String>().ok().and_then(|j| serde_json::from_str::<State>(&j).ok());
+            if !send(s.or_else(|| current(conn))) {
+                return;
+            }
+        }
+    }
+}
+
 impl Notifications {
     pub fn new(name: &str, cfg: Value, tx: Sender) -> Notifications {
         let base = LabelBase::new(name, "notifications", cfg, "{icon}");
-        Notifications { id: super::next_id(), base, tx, stop: Arc::new(Mutex::new(false)) }
+        Notifications { id: super::next_id(), base, tx, stop: Arc::default(), last: None }
     }
 
     fn start(&self) {
-        let tx = self.tx.clone();
-        let id = self.id;
-        let stop = self.stop.clone();
+        let (tx, id, stop) = (self.tx.clone(), self.id, self.stop.clone());
         std::thread::Builder::new()
             .name("notifications".into())
-            .spawn(move || loop {
-                let Ok(conn) = Connection::session() else {
-                    std::thread::sleep(Duration::from_secs(5));
-                    continue;
-                };
-                let send = {
-                    let (tx, stop) = (tx.clone(), stop.clone());
-                    move |s: Option<State>| !*stop.lock().unwrap() && tx.send(Msg::Module(id, Box::new(s))).is_ok()
-                };
-                if !send(current(&conn)) {
-                    return;
-                }
-                let owner = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.DBus")
-                    .and_then(|b| b.member("NameOwnerChanged"))
-                    .and_then(|b| b.arg(0, NAME))
-                    .map(|b| b.build());
-                let changed = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface(NAME)
-                    .and_then(|b| b.member("StateChanged"))
-                    .map(|b| b.build());
-                let (Ok(owner), Ok(changed)) = (owner, changed) else { return };
-                {
-                    let (conn, send) = (conn.clone(), send.clone());
-                    std::thread::spawn(move || {
-                        if let Ok(it) = MessageIterator::for_match_rule(owner, &conn, None) {
-                            for _ in it {
-                                std::thread::sleep(Duration::from_millis(200));
-                                if !send(current(&conn)) {
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-                if let Ok(it) = MessageIterator::for_match_rule(changed, &conn, None) {
-                    for m in it.flatten() {
-                        let s = m.body().deserialize::<String>().ok().and_then(|j| serde_json::from_str::<State>(&j).ok());
-                        if !send(s.or_else(|| current(&conn))) {
+            .spawn(move || {
+                while !stop.is_set() {
+                    if let Ok(conn) = Connection::session() {
+                        if !stop.attach(&conn) {
                             return;
                         }
+                        watch(&conn, id, &tx, &stop);
                     }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
             })
             .ok();
     }
 
     fn update(&mut self, ui: &mut Ui, s: Option<State>) {
+        self.last = s.clone();
         let Some(s) = s else {
             self.base.set_visible(ui, false);
             return;
@@ -160,17 +169,17 @@ impl Module for Notifications {
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        if let PEv::Press { button, .. } = ev {
-            match button.number() {
-                1 if self.base.cfg.get("on-click").is_none() => call("Toggle"),
-                3 if self.base.cfg.get("on-click-right").is_none() => call("ToggleDnd"),
-                _ => {}
-            }
+        if self.base.unbound_press(ev, 1) {
+            call("Toggle");
+        } else if self.base.unbound_press(ev, 3) {
+            call("ToggleDnd");
         }
-        self.base.handle_pointer(ui, ev, cx);
+        if let Some(UserEvent::Click) = self.base.handle_pointer(ui, ev, cx) {
+            self.update(ui, self.last.clone());
+        }
     }
 
     fn shutdown(&mut self) {
-        *self.stop.lock().unwrap() = true;
+        self.stop.set();
     }
 }

@@ -25,6 +25,7 @@ pub struct Network {
     down_prev: u64,
     up_prev: u64,
     sample_secs: f64,
+    ready: bool,
 }
 
 impl Network {
@@ -45,11 +46,8 @@ impl Network {
             down_prev: 0,
             up_prev: 0,
             sample_secs: 0.0,
+            ready: false,
         }
-    }
-
-    fn cfg_str(&self, k: &str) -> Option<String> {
-        self.base.cfg.get(k).and_then(Value::as_str).map(str::to_string)
     }
 
     fn network_state(&self, cx: &Cx) -> &'static str {
@@ -79,8 +77,8 @@ impl Network {
                 elapsed = self.interval.as_secs_f64();
             }
             self.last_sample = now;
-            down = self.st.rx_bytes.wrapping_sub(self.down_total);
-            up = self.st.tx_bytes.wrapping_sub(self.up_total);
+            down = self.st.rx_bytes.saturating_sub(self.down_total);
+            up = self.st.tx_bytes.saturating_sub(self.up_total);
             self.down_total = self.st.rx_bytes;
             self.up_total = self.st.tx_bytes;
             self.down_prev = down;
@@ -100,14 +98,14 @@ impl Network {
                 ui.remove_class(self.base.label, &self.state.clone());
             }
             let pick = |prefix: &str| -> Option<String> {
-                if !threshold_state.is_empty() {
-                    if let Some(f) = self.cfg_str(&format!("{prefix}-{state}-{threshold_state}")) {
-                        return Some(f);
-                    }
+                if !threshold_state.is_empty()
+                    && let Some(f) = self.base.cfg_str(&format!("{prefix}-{state}-{threshold_state}"))
+                {
+                    return Some(f);
                 }
-                self.cfg_str(&format!("{prefix}-{state}"))
+                self.base.cfg_str(&format!("{prefix}-{state}"))
             };
-            let fmt = pick("format").or_else(|| self.cfg_str("format")).unwrap_or_else(|| "{ifname}".into());
+            let fmt = pick("format").or_else(|| self.base.cfg_str("format")).unwrap_or_else(|| "{ifname}".into());
             tooltip_format = pick("tooltip-format").unwrap_or_default();
             self.base.format = fmt;
             ui.add_class(self.base.label, &state);
@@ -142,13 +140,13 @@ impl Network {
             ("icon", Arg::from(icon.as_str())),
             ("bandwidthDownBits", Arg::from(bits(down))),
             ("bandwidthUpBits", Arg::from(bits(up))),
-            ("bandwidthTotalBits", Arg::from(bits(down + up))),
+            ("bandwidthTotalBits", Arg::from(bits(down.saturating_add(up)))),
             ("bandwidthDownOctets", Arg::from(per(down, "o/s"))),
             ("bandwidthUpOctets", Arg::from(per(up, "o/s"))),
-            ("bandwidthTotalOctets", Arg::from(per(down + up, "o/s"))),
+            ("bandwidthTotalOctets", Arg::from(per(down.saturating_add(up), "o/s"))),
             ("bandwidthDownBytes", Arg::from(per(down, "B/s"))),
             ("bandwidthUpBytes", Arg::from(per(up, "B/s"))),
-            ("bandwidthTotalBytes", Arg::from(per(down + up, "B/s"))),
+            ("bandwidthTotalBytes", Arg::from(per(down.saturating_add(up), "B/s"))),
             ("linkSpeed", Arg::from(pow_format(st.link_speed * 1_000_000, "b/s", false))),
         ];
         let text = format(&self.base.format, named.first().map(|n| &n.1), &named);
@@ -156,7 +154,7 @@ impl Network {
         self.base.set_visible(ui, !text.is_empty());
         if self.base.tooltip_enabled {
             if tooltip_format.is_empty() {
-                tooltip_format = self.cfg_str("tooltip-format").unwrap_or_default();
+                tooltip_format = self.base.cfg_str("tooltip-format").unwrap_or_default();
             }
             let t = if tooltip_format.is_empty() { text } else { format(&tooltip_format, named.first().map(|n| &n.1), &named) };
             self.base.set_tooltip(ui, Some(t));
@@ -171,15 +169,11 @@ impl Module for Network {
 
     fn build(&mut self, ui: &mut Ui, parent: NodeId, cx: &mut Cx) {
         self.base.build(ui, parent, cx.module as u32 + 1);
-        let initial = net::snapshot(self.cfg_str("interface").as_deref());
-        self.down_total = initial.rx_bytes;
-        self.up_total = initial.tx_bytes;
-        self.st = initial;
-        self.update(ui, cx);
+        self.base.set_visible(ui, false);
         let tx = self.tx.clone();
         let id = self.id;
         let alive = self.alive.clone();
-        let iface = self.cfg_str("interface");
+        let iface = self.base.cfg_str("interface");
         let interval = self.interval;
         std::thread::Builder::new()
             .name("network".into())
@@ -191,19 +185,26 @@ impl Module for Network {
 
     fn message(&mut self, ui: &mut Ui, msg: Box<dyn Any + Send>, cx: &mut Cx) {
         if let Ok(st) = msg.downcast::<NetState>() {
+            if !self.ready || st.ifindex != self.st.ifindex || st.ifname != self.st.ifname {
+                self.down_total = st.rx_bytes;
+                self.up_total = st.tx_bytes;
+                self.down_prev = 0;
+                self.up_prev = 0;
+            }
+            self.ready = true;
             self.st = *st;
             self.update(ui, cx);
         }
     }
 
     fn broadcast(&mut self, ui: &mut Ui, msg: &Msg, cx: &mut Cx) {
-        if matches!(msg, Msg::Bluetooth(_)) {
+        if self.ready && matches!(msg, Msg::Bluetooth(_)) {
             self.update(ui, cx);
         }
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        if self.base.handle_pointer(ui, ev, cx).is_some() {
+        if self.base.handle_pointer(ui, ev, cx).is_some() && self.ready {
             self.update(ui, cx);
         }
     }

@@ -10,6 +10,7 @@ use crate::markup::escape;
 use crate::ui::{NodeId, Ui};
 
 const T_TICK: u64 = 1;
+const MAX_WAIT_MS: u64 = 5000;
 
 /// `clock`: waybar-style `{:%strftime}` formats with an optional time zone. When
 /// `active-app-id` is set, the label gets the `active` class while a window with that
@@ -86,7 +87,9 @@ impl Clock {
         }
         let secs = now.timestamp().as_second().rem_euclid(self.interval as i64) as u64;
         let ms = now.timestamp().subsec_millisecond().max(0) as u64;
-        let wait = (self.interval * 1000).saturating_sub(secs * 1000 + ms).max(50);
+        // Timers do not advance during suspend, so wake at least every few seconds to
+        // catch up with the wall clock after a resume. Unchanged text is not redrawn.
+        let wait = (self.interval * 1000).saturating_sub(secs * 1000 + ms).clamp(50, MAX_WAIT_MS);
         cx.timer(T_TICK, Duration::from_millis(wait + 5));
     }
 }

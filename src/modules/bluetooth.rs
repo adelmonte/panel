@@ -19,14 +19,10 @@ impl Bluetooth {
         Bluetooth { id: super::next_id(), base, state: String::new() }
     }
 
-    fn cfg_str(&self, k: &str) -> Option<String> {
-        self.base.cfg.get(k).and_then(Value::as_str).map(str::to_string)
-    }
-
     fn update(&mut self, ui: &mut Ui, cx: &mut Cx) {
         let bt = &cx.shared.bt;
-        let alias_cfg = self.cfg_str("controller-alias");
-        let name_cfg = self.cfg_str("controller");
+        let alias_cfg = self.base.cfg_str("controller-alias");
+        let name_cfg = self.base.cfg_str("controller");
         let controller: Option<Controller> = bt
             .controllers
             .iter()
@@ -69,24 +65,24 @@ impl Bluetooth {
         let mut icon_label = icon.clone();
         let mut icon_tooltip = icon.clone();
         if !self.base.alt {
-            self.base.format = if battery_available && self.cfg_str("format-connected-battery").is_some() {
+            self.base.format = if let Some(f) = self.base.cfg_str("format-connected-battery").filter(|_| battery_available) {
                 icon_label = get_icon(icons, focused.battery.unwrap_or(0) as u16, &[], 100);
-                self.cfg_str("format-connected-battery").unwrap()
-            } else if let Some(f) = self.cfg_str(&format!("format-{state}")) {
                 f
-            } else if let Some(f) = self.cfg_str("format") {
+            } else if let Some(f) = self.base.cfg_str(&format!("format-{state}")) {
+                f
+            } else if let Some(f) = self.base.cfg_str("format") {
                 f
             } else {
                 " {status}".into()
             };
         }
-        let tooltip_format = if battery_available && self.cfg_str("tooltip-format-connected-battery").is_some() {
+        let tooltip_format = if let Some(f) = self.base.cfg_str("tooltip-format-connected-battery").filter(|_| battery_available) {
             icon_tooltip = get_icon(icons, focused.battery.unwrap_or(0) as u16, &[], 100);
-            self.cfg_str("tooltip-format-connected-battery").unwrap()
-        } else if let Some(f) = self.cfg_str(&format!("tooltip-format-{state}")) {
+            f
+        } else if let Some(f) = self.base.cfg_str(&format!("tooltip-format-{state}")) {
             f
         } else {
-            self.cfg_str("tooltip-format").unwrap_or_default()
+            self.base.cfg_str("tooltip-format").unwrap_or_default()
         };
         let set = |ui: &mut Ui, c: &str, on: bool| ui.set_class(self.base.label, c, on);
         set(ui, "discoverable", controller.as_ref().is_some_and(|c| c.discoverable));
@@ -100,73 +96,56 @@ impl Bluetooth {
         let controller_alias = controller.as_ref().map(|c| escape(&single_line(&c.alias))).unwrap_or_default();
         let caddr = controller.as_ref().map(|c| c.address.clone()).unwrap_or_default();
         let caddr_type = controller.as_ref().map(|c| c.address_type.clone()).unwrap_or_default();
-        let device_alias = escape(&single_line(&focused.alias));
-        let common = |icon: &str, extra: Option<&str>| -> Vec<(&'static str, Arg)> {
-            let mut v: Vec<(&'static str, Arg)> = vec![
+        let controller_args = || -> Vec<(&'static str, Arg)> {
+            vec![
                 ("status", Arg::from(state.as_str())),
                 ("num_connections", Arg::from(connected.len())),
                 ("controller_address", Arg::from(caddr.as_str())),
                 ("controller_address_type", Arg::from(caddr_type.as_str())),
                 ("controller_alias", Arg::from(controller_alias.as_str())),
-                ("device_address", Arg::from(focused.address.as_str())),
-                ("device_address_type", Arg::from(focused.address_type.as_str())),
-                ("device_alias", Arg::from(device_alias.as_str())),
-                ("icon", Arg::from(icon)),
-                ("device_battery_percentage", Arg::Int(focused.battery.unwrap_or(0) as i64)),
-                ("device_battery_percentage_peripheral", Arg::Int(0)),
-            ];
-            if let Some(e) = extra {
-                v.push(("device_enumerate", Arg::from(e)));
-            }
-            v
+            ]
         };
         if self.base.format.is_empty() {
             self.base.set_visible(ui, false);
         } else {
             self.base.set_visible(ui, true);
-            let named = common(&icon_label, None);
+            let mut named = controller_args();
+            named.extend(device_args(&focused, &icon_label));
             let s = format(&self.base.format, named.first().map(|n| &n.1), &named);
             self.base.set_markup(ui, &s);
         }
         if self.base.tooltip_enabled {
-            let en = self.cfg_str("tooltip-format-enumerate-connected");
-            let enb = self.cfg_str("tooltip-format-enumerate-connected-battery");
-            let mut enumerate = String::new();
-            if en.is_some() || enb.is_some() {
-                for dev in &connected {
-                    if enb.is_some() && dev.battery.is_some() || en.is_some() {
-                        enumerate.push('\n');
-                        let (f, ic) = if enb.is_some() && dev.battery.is_some() {
-                            (enb.clone().unwrap(), get_icon(icons, dev.battery.unwrap_or(0) as u16, &[], 100))
-                        } else {
-                            (en.clone().unwrap(), String::new())
-                        };
-                        let alias = escape(&single_line(&dev.alias));
-                        let named: Vec<(&str, Arg)> = vec![
-                            ("device_address", Arg::from(dev.address.as_str())),
-                            ("device_address_type", Arg::from(dev.address_type.as_str())),
-                            ("device_alias", Arg::from(alias.as_str())),
-                            ("icon", Arg::from(ic.as_str())),
-                            ("device_battery_percentage", Arg::Int(dev.battery.unwrap_or(0) as i64)),
-                            ("device_battery_percentage_peripheral", Arg::Int(0)),
-                            ("status", Arg::from(state.as_str())),
-                            ("num_connections", Arg::from(connected.len())),
-                            ("controller_address", Arg::from(caddr.as_str())),
-                            ("controller_address_type", Arg::from(caddr_type.as_str())),
-                            ("controller_alias", Arg::from(controller_alias.as_str())),
-                        ];
-                        enumerate.push_str(&format(&f, named.first().map(|n| &n.1), &named));
-                    }
-                }
-                if !enumerate.is_empty() {
-                    enumerate.remove(0);
-                }
+            let en = self.base.cfg_str("tooltip-format-enumerate-connected");
+            let enb = self.base.cfg_str("tooltip-format-enumerate-connected-battery");
+            let mut lines = Vec::new();
+            for dev in &connected {
+                let (f, ic) = match (&enb, &en) {
+                    (Some(f), _) if dev.battery.is_some() => (f, get_icon(icons, dev.battery.unwrap_or(0) as u16, &[], 100)),
+                    (_, Some(f)) => (f, String::new()),
+                    _ => continue,
+                };
+                let mut named = device_args(dev, &ic);
+                named.extend(controller_args());
+                lines.push(format(f, named.first().map(|n| &n.1), &named));
             }
-            let named = common(&icon_tooltip, Some(&enumerate));
+            let mut named = controller_args();
+            named.extend(device_args(&focused, &icon_tooltip));
+            named.push(("device_enumerate", Arg::from(lines.join("\n"))));
             let t = format(&tooltip_format, named.first().map(|n| &n.1), &named);
             self.base.set_tooltip(ui, Some(t));
         }
     }
+}
+
+fn device_args(dev: &Device, icon: &str) -> Vec<(&'static str, Arg)> {
+    vec![
+        ("device_address", Arg::from(dev.address.as_str())),
+        ("device_address_type", Arg::from(dev.address_type.as_str())),
+        ("device_alias", Arg::from(escape(&single_line(&dev.alias)))),
+        ("icon", Arg::from(icon)),
+        ("device_battery_percentage", Arg::Int(dev.battery.unwrap_or(0) as i64)),
+        ("device_battery_percentage_peripheral", Arg::Int(0)),
+    ]
 }
 
 impl Module for Bluetooth {

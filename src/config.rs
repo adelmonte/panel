@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+pub const DEFAULT_CONFIG: &str = include_str!("../examples/default.jsonc");
+pub const DEFAULT_STYLE: &str = include_str!("../examples/style.css");
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -45,32 +48,42 @@ pub fn expand_path(p: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Strips // and /* */ comments and trailing commas so serde_json can read JSONC.
+/// Strips // and /* */ comments and trailing commas so serde_json can read JSONC. Newlines
+/// are kept so error positions still match the file.
 pub fn strip_jsonc(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
+    // A comma waiting to see whether the next token closes a list, and the whitespace after it.
+    let mut pending: Option<String> = None;
     let mut chars = src.chars().peekable();
-    let mut in_str = false;
-    while let Some(c) = chars.next() {
-        if in_str {
-            out.push(c);
-            if c == '\\' {
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            } else if c == '"' {
-                in_str = false;
+    let emit = |out: &mut String, pending: &mut Option<String>, keep_comma: bool, c: char| {
+        if let Some(ws) = pending.take() {
+            if keep_comma {
+                out.push(',');
             }
-            continue;
+            out.push_str(&ws);
         }
+        out.push(c);
+    };
+    while let Some(c) = chars.next() {
         match c {
             '"' => {
-                in_str = true;
-                out.push(c);
+                emit(&mut out, &mut pending, true, c);
+                while let Some(n) = chars.next() {
+                    out.push(n);
+                    match n {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
             }
             '/' if chars.peek() == Some(&'/') => {
                 for n in chars.by_ref() {
                     if n == '\n' {
-                        out.push('\n');
+                        match &mut pending {
+                            Some(ws) => ws.push(n),
+                            None => out.push(n),
+                        }
                         break;
                     }
                 }
@@ -83,54 +96,51 @@ pub fn strip_jsonc(src: &str) -> String {
                         break;
                     }
                     if n == '\n' {
-                        out.push('\n');
+                        match &mut pending {
+                            Some(ws) => ws.push(n),
+                            None => out.push(n),
+                        }
                     }
                     prev = n;
                 }
             }
-            _ => out.push(c),
+            ',' => {
+                if let Some(ws) = pending.take() {
+                    out.push(',');
+                    out.push_str(&ws);
+                }
+                pending = Some(String::new());
+            }
+            c if c.is_whitespace() => match &mut pending {
+                Some(ws) => ws.push(c),
+                None => out.push(c),
+            },
+            '}' | ']' => emit(&mut out, &mut pending, false, c),
+            _ => emit(&mut out, &mut pending, true, c),
         }
     }
-    let mut cleaned = String::with_capacity(out.len());
-    let bytes: Vec<char> = out.chars().collect();
-    let mut in_str = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_str {
-            cleaned.push(c);
-            if c == '\\' && i + 1 < bytes.len() {
-                cleaned.push(bytes[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_str = false;
-            }
-        } else if c == '"' {
-            in_str = true;
-            cleaned.push(c);
-        } else if c == ',' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_whitespace() {
-                j += 1;
-            }
-            if j >= bytes.len() || bytes[j] == '}' || bytes[j] == ']' {
-                i += 1;
-                continue;
-            }
-            cleaned.push(c);
-        } else {
-            cleaned.push(c);
-        }
-        i += 1;
+    if let Some(ws) = pending {
+        out.push(',');
+        out.push_str(&ws);
     }
-    cleaned
+    out
+}
+
+pub fn parse_jsonc(src: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(&strip_jsonc(src))
 }
 
 pub fn load_json(path: &Path) -> Result<Value, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&strip_jsonc(&src)).map_err(|e| format!("{}: {e}", path.display()))
+    parse_jsonc(&src).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The config at `path` (the built-in default when the file doesn't exist) and the problems
+/// found in it, or why it couldn't be read or parsed.
+pub fn load(path: &Path) -> Result<(Value, Vec<String>), String> {
+    let config = if path.exists() { load_json(path)? } else { parse_jsonc(DEFAULT_CONFIG).expect("built-in config") };
+    let problems = crate::validate::check(&config);
+    Ok((config, problems))
 }
 
 #[cfg(test)]
@@ -139,8 +149,11 @@ mod tests {
 
     #[test]
     fn jsonc() {
-        let v: Value = serde_json::from_str(&strip_jsonc("{\n // c\n \"a\": \"x//y\", /* b */ \"b\": [1,2,],\n}")).unwrap();
-        assert_eq!(v["a"], "x//y");
+        let v: Value = serde_json::from_str(&strip_jsonc("{\n // c\n \"a\": \"x//y\\\"\", /* b */ \"b\": [1,2, // d\n],\n \"c\": {\"d\": 1,/* e */},\n}")).unwrap();
+        assert_eq!(v["a"], "x//y\"");
         assert_eq!(v["b"][1], 2);
+        assert_eq!(v["c"]["d"], 1);
+        let err = serde_json::from_str::<Value>(&strip_jsonc("{\n/* a\nb */\n\"x\": ,\n}")).unwrap_err();
+        assert_eq!(err.line(), 5);
     }
 }

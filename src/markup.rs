@@ -115,7 +115,7 @@ fn parse_size(v: &str) -> Option<Size> {
 }
 
 fn parse_weight(v: &str) -> Option<u16> {
-    Some(match v.trim().to_ascii_lowercase().as_str() {
+    Some(match v.trim().to_ascii_lowercase().replace('-', "").as_str() {
         "thin" => 100,
         "ultralight" | "extralight" => 200,
         "light" => 300,
@@ -145,8 +145,7 @@ pub fn apply_font_desc(a: &mut SpanAttrs, desc: &str) {
             words.pop();
         }
     }
-    loop {
-        let Some(last) = words.last() else { break };
+    while let Some(last) = words.last() {
         let l = last.to_ascii_lowercase();
         if let Some(w) = parse_weight(&l).filter(|_| l.parse::<f32>().is_err()) {
             a.weight = Some(w);
@@ -209,13 +208,12 @@ pub fn parse(markup: &str) -> Option<Vec<Span>> {
     let mut i = 0;
     let flush = |text: &mut String, spans: &mut Vec<Span>, attrs: &SpanAttrs| {
         if !text.is_empty() {
-            if let Some(last) = spans.last_mut() {
-                if last.attrs == *attrs {
+            if let Some(last) = spans.last_mut()
+                && last.attrs == *attrs {
                     last.text.push_str(text);
                     text.clear();
                     return;
                 }
-            }
             spans.push(Span { text: std::mem::take(text), attrs: attrs.clone() });
         }
     };

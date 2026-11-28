@@ -94,11 +94,10 @@ impl TextEngine {
                         let face = ttf_parser::Face::parse(data, idx).ok()?;
                         let mut v = Vec::new();
                         for n in face.names() {
-                            if matches!(n.name_id, 1 | 16 | 4) {
-                                if let Some(s) = n.to_string() {
+                            if matches!(n.name_id, 1 | 16 | 4)
+                                && let Some(s) = n.to_string() {
                                     v.push(s);
                                 }
-                            }
                         }
                         Some(v)
                     })
@@ -130,15 +129,10 @@ impl TextEngine {
             "serif" => Some("serif"),
             _ => None,
         };
+        let real = || self.fs.db().faces().find_map(|f| f.families.iter().find(|(n, _)| n.to_lowercase() == key).map(|(n, _)| n.clone()));
         let res = if let Some(g) = generic {
             self.generics.get(g).cloned().map(|f| (f, None))
-        } else if self.fs.db().faces().any(|f| f.families.iter().any(|(n, _)| n.to_lowercase() == key)) {
-            let real = self
-                .fs
-                .db()
-                .faces()
-                .find_map(|f| f.families.iter().find(|(n, _)| n.to_lowercase() == key).map(|(n, _)| n.clone()))
-                .unwrap();
+        } else if let Some(real) = real() {
             Some((real, None))
         } else {
             let aliases = self.build_aliases();
@@ -149,7 +143,7 @@ impl TextEngine {
                     let implied = if weights.len() == 1 { Some(weights[0]) } else { None };
                     Some((fam, implied))
                 }
-                _ => fc_match(name).filter(|f| f.to_lowercase() != key || true).and_then(|f| {
+                _ => fc_match(name).and_then(|f| {
                     let lf = f.to_lowercase();
                     self.fs
                         .db()
@@ -341,7 +335,6 @@ impl TextEngine {
     }
 
     /// Rasterizes a layout into a premultiplied RGBA pixmap at the layout's scale.
-    /// `alpha_only` renders every glyph opaque black (used for shadow masks).
     pub fn rasterize(&mut self, layout: &TextLayout, pad: u32) -> Option<Pixmap> {
         let s = layout.scale;
         let w = (layout.full_width.max(layout.width) * s).ceil() as u32 + pad * 2 + 2;

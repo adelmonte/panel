@@ -6,7 +6,6 @@
     "height": 28,
     "spacing": 0,
     "reload_style_on_change": true,
-    "fixed-center": false,
     "modules-left": [
         "launcher",
         "niri/workspaces",
@@ -209,8 +208,7 @@
         "tooltip-format-connected": "{controller_alias}\t{controller_address}\n\n{device_enumerate}",
         "tooltip-format-enumerate-connected": "{device_alias}\t{device_address}",
         "on-click": "rfkill unblock bluetooth; exec kitty --single-instance --title bluetui fish -c bluetui",
-        "on-click-right": "rfkill toggle bluetooth",
-        "interval": 5
+        "on-click-right": "rfkill toggle bluetooth"
     },
 
     "network": {

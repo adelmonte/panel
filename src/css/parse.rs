@@ -52,7 +52,7 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
             let q = c;
             i += 1;
             let mut s = String::new();
-            while i < n && chars[i] != q {
+            while i < n && chars[i] != q && chars[i] != '\n' {
                 if chars[i] == '\\' && i + 1 < n {
                     i += 1;
                     if chars[i] == '\n' {
@@ -248,6 +248,7 @@ pub struct Sheet {
     pub colors: HashMap<String, Vec<Tok>>,
     pub keyframes: HashMap<String, Keyframes>,
     pub imported_files: Vec<PathBuf>,
+    pub errors: Vec<String>,
 }
 
 struct P<'a> {
@@ -367,7 +368,6 @@ fn parse_nth(args: &[Tok]) -> Option<(i32, i32)> {
         "odd" => return Some((2, 1)),
         "even" => return Some((2, 0)),
         "first" => return Some((0, 1)),
-        "last" => return Some((0, 1)),
         _ => {}
     }
     if let Some(npos) = s.find('n') {
@@ -425,7 +425,6 @@ fn parse_compound(p: &mut P) -> Option<Compound> {
                         "first-child" => Pseudo::FirstChild,
                         "last-child" => Pseudo::LastChild,
                         "only-child" => Pseudo::OnlyChild,
-                        "indeterminate" | "link" | "visited" | "inconsistent" => Pseudo::Never,
                         _ => Pseudo::Never,
                     }),
                     Some(Tok::Func(name)) => {
@@ -451,6 +450,9 @@ fn parse_compound(p: &mut P) -> Option<Compound> {
                                     }
                                 }
                                 Pseudo::Not(list)
+                            }
+                            "nth-child" if matches!(args.as_slice(), [Tok::Ident(s)] if s.eq_ignore_ascii_case("last")) => {
+                                Pseudo::NthLastChild(0, 1)
                             }
                             "nth-child" => parse_nth(&args).map(|(a, b)| Pseudo::NthChild(a, b)).unwrap_or(Pseudo::Never),
                             "nth-last-child" => {
@@ -531,7 +533,8 @@ fn parse_selector(toks: &[Tok]) -> Option<Selector> {
     Some(Selector { parts, specificity: spec })
 }
 
-fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
+/// Splits tokens at top-level commas, trimming whitespace around each part.
+pub fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
     let mut out = vec![Vec::new()];
     let mut depth = 0;
     for t in toks {
@@ -546,11 +549,7 @@ fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
         }
         out.last_mut().unwrap().push(t.clone());
     }
-    out
-}
-
-pub fn split_commas_pub(toks: &[Tok]) -> Vec<Vec<Tok>> {
-    split_commas(toks).into_iter().map(|v| trim_ws(&v).to_vec()).collect()
+    out.into_iter().map(|v| trim_ws(&v).to_vec()).collect()
 }
 
 impl Sheet {
@@ -607,13 +606,18 @@ impl Sheet {
                                 } else {
                                     base.map(|b| b.join(&path)).unwrap_or(path)
                                 };
-                                if depth < 8 {
+                                if self.imported_files.contains(&path) {
+                                    self.errors.push(format!("@import {}: imported more than once (or imports itself), skipped", path.display()));
+                                } else if depth < 8 {
                                     match std::fs::read_to_string(&path) {
                                         Ok(src) => {
                                             self.imported_files.push(path.clone());
                                             self.parse_into(&src, path.parent(), depth + 1);
                                         }
-                                        Err(e) => tracing::warn!("css import {}: {e}", path.display()),
+                                        Err(e) => {
+                                            tracing::warn!("css import {}: {e}", path.display());
+                                            self.errors.push(format!("@import {}: {e}", path.display()));
+                                        }
                                     }
                                 }
                             }
@@ -701,6 +705,18 @@ mod tests {
         let sel = &s.rules[0].selectors[0];
         assert_eq!(sel.parts[0].0.id.as_deref(), Some("custom-clock"));
         assert_eq!(sel.parts[1].0.pseudos, vec![Pseudo::Hover]);
+    }
+
+    #[test]
+    fn unclosed_string_ends_at_newline() {
+        let s = Sheet::parse("a { font-family: \"x; }\nb { }\nlabel { color: red; }", None);
+        assert!(s.rules.iter().any(|r| r.selectors[0].parts[0].0.tag.as_deref() == Some("label")));
+    }
+
+    #[test]
+    fn nth_child_last() {
+        let s = Sheet::parse("a:nth-child(last) { color: red; }", None);
+        assert_eq!(s.rules[0].selectors[0].parts[0].0.pseudos, vec![Pseudo::NthLastChild(0, 1)]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod compositor;
 mod settings;
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,16 +22,32 @@ pub const STYLES: &str = include_str!("styles.css");
 /// audio indicator widgets only.
 pub const SCOPE: u32 = 1;
 
+/// Unknown keys (at any depth) and invalid values in the module's settings.
+pub fn config_problems(cfg: &Value) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let res: Result<Settings, _> = serde_ignored::deserialize(cfg, |path| {
+        let path = path.to_string();
+        if path != "module_path" && !path.starts_with("cursor") {
+            unknown.push(format!("unknown setting \"{path}\""));
+        }
+    });
+    match res {
+        Ok(_) => unknown,
+        Err(e) => vec![format!("{e}; all of its settings are ignored")],
+    }
+}
+
 const T_TOOLTIP: u64 = 1 << 60;
 const T_DND: u64 = 2 << 60;
-const T_SCROLL_END: u64 = 3 << 60;
 const T_SMOOTH: u64 = 4 << 60;
 const ID_MASK: u64 = (1 << 60) - 1;
+
+/// Sent by the reposition thread once niri has handled a drag.
+struct DragDone;
 
 struct Btn {
     app_id: Option<String>,
     node: NodeId,
-    layout_box: NodeId,
     image: NodeId,
     audio_box: NodeId,
     audio_label: NodeId,
@@ -40,6 +57,7 @@ struct Btn {
     full_width: i32,
     icon_dim: i32,
     workspace_id: Option<u64>,
+    tiled: bool,
     title: Option<String>,
     notification_urgent: bool,
     compositor_urgent: bool,
@@ -72,7 +90,7 @@ pub struct WindowButtons {
     id: u64,
     settings: Settings,
     cursor: Option<bool>,
-    root: NodeId,
+    main: NodeId,
     left_arrow: NodeId,
     right_arrow: NodeId,
     scrolled: NodeId,
@@ -97,9 +115,11 @@ pub struct WindowButtons {
     dnd_timer: Option<u64>,
     hovered: Option<u64>,
     tooltip_timer: Option<u64>,
-    scroll_to_focused: bool,
+    scroll_to: Option<u64>,
+    scroll_acc: f64,
+    viewport: i32,
     smooth: Option<(f32, f32, Instant)>,
-    other_press: Option<(Button, NodeId)>,
+    arrow_press: Option<NodeId>,
 }
 
 fn single_line(s: &str, allow_breaks: bool) -> String {
@@ -233,7 +253,7 @@ impl WindowButtons {
             id: super::next_id(),
             settings,
             cursor,
-            root: 0,
+            main: 0,
             left_arrow: 0,
             right_arrow: 0,
             scrolled: 0,
@@ -258,9 +278,11 @@ impl WindowButtons {
             dnd_timer: None,
             hovered: None,
             tooltip_timer: None,
-            scroll_to_focused: false,
+            scroll_to: None,
+            scroll_acc: 0.0,
+            viewport: 0,
             smooth: None,
-            other_press: None,
+            arrow_press: None,
         }
     }
 
@@ -271,11 +293,10 @@ impl WindowButtons {
             *max_content = max_width;
             *f = fill;
         }
-        let main = ui.node(self.scrolled).parent.unwrap_or(self.root);
         if fill {
-            ui.set_size_request(main, -1.0, -1.0);
+            ui.set_size_request(self.main, -1.0, -1.0);
         } else {
-            ui.set_size_request(main, max_width, -1.0);
+            ui.set_size_request(self.main, max_width, -1.0);
         }
         ui.relayout();
     }
@@ -283,14 +304,16 @@ impl WindowButtons {
     fn calculate_button_width(&self, count: i32, output: &str) -> i32 {
         let min_width = self.settings.min_button_width(Some(output));
         let max_width = self.settings.max_button_width(Some(output));
-        let limit = self.settings.max_taskbar_width_for_output(Some(output));
+        let mut limit = self.settings.max_taskbar_width_for_output(Some(output));
+        if self.viewport > 0 && !self.settings.fill_available_width(Some(output)) {
+            limit = limit.min(self.viewport);
+        }
         if max_width * count > limit { (limit / count.max(1)).max(min_width).max(1) } else { max_width }
     }
 
     fn create_button(&self, ui: &mut Ui, window: &niri_ipc::Window, owner: u32) -> Btn {
         let s = &self.settings;
         let show_titles = s.show_window_titles() && !s.should_toggle_title(window.app_id.as_deref(), window.title.as_deref());
-        let gap = s.icon_spacing();
         let node = ui.add_box(self.container, "button", false);
         ui.add_class(node, "flat");
         ui.node_mut(node).scopes.push(SCOPE);
@@ -300,7 +323,7 @@ impl WindowButtons {
         }
         let layout_box = ui.add_box(node, "box", false);
         if let crate::ui::Kind::Box { spacing, .. } = &mut ui.node_mut(layout_box).kind {
-            *spacing = gap as f32;
+            *spacing = s.icon_spacing() as f32;
         }
         let image = ui.add_image(layout_box, s.icon_size() as f32);
         let audio_box = ui.add_box(layout_box, "widget", false);
@@ -322,14 +345,6 @@ impl WindowButtons {
                 l.overflow = Overflow::None;
             }
         }
-        let max_width = s.max_button_width(None);
-        ui.set_size_request(node, max_width as f32, -1.0);
-        if show_titles && s.truncate_titles() {
-            let max_chars = (max_width - s.icon_size() - gap - 16) / 8;
-            if let Some(l) = ui.label_mut(title_label) {
-                l.max_width_chars = Some(max_chars);
-            }
-        }
         ui.set_visible(title_label, false);
         if s.audio_indicator().enabled && s.audio_indicator().clickable {
             ui.node_mut(audio_box).tooltip = Some("Toggle mute".into());
@@ -338,7 +353,6 @@ impl WindowButtons {
         Btn {
             app_id: window.app_id.clone(),
             node,
-            layout_box,
             image,
             audio_box,
             audio_label,
@@ -348,6 +362,7 @@ impl WindowButtons {
             full_width: 0,
             icon_dim: s.icon_size(),
             workspace_id: window.workspace_id,
+            tiled: window.layout.pos_in_scrolling_layout.is_some(),
             title: window.title.clone(),
             notification_urgent: false,
             compositor_urgent: false,
@@ -372,6 +387,9 @@ impl WindowButtons {
         let allow = self.settings.allow_title_linebreaks();
         let Some(b) = self.buttons.get_mut(&wid) else { return };
         if let Some(t) = title {
+            if b.title.as_deref() != Some(t) && ui.node(b.node).tooltip.is_some() {
+                ui.node_mut(b.node).tooltip = Some(crate::markup::escape(t));
+            }
             b.title = Some(t.to_string());
         }
         if b.display_titles {
@@ -386,13 +404,11 @@ impl WindowButtons {
                 }
             }
         }
-        if let (Some(app_id), Some(t)) = (b.app_id.clone(), title) {
-            for class in self.settings.get_app_classes(&app_id) {
-                ui.remove_class(b.node, class);
-            }
+        if let (Some(app_id), Some(t)) = (b.app_id.as_deref(), title) {
             let (idx, name) = cx.shared.niri.resolve_workspace(b.workspace_id).map_or((None, None), |(i, n)| (Some(i), n));
-            for class in self.settings.match_app_rules(&app_id, t, idx, name) {
-                ui.add_class(b.node, class);
+            let wanted: Vec<&str> = self.settings.match_app_rules(app_id, t, idx, name).collect();
+            for class in self.settings.get_app_classes(app_id) {
+                ui.set_class(b.node, class, wanted.contains(&class));
             }
         }
     }
@@ -463,28 +479,41 @@ impl WindowButtons {
     fn handle_window_update(&mut self, ui: &mut Ui, snapshot: WindowSnapshot, cx: &mut Cx) {
         let output = cx.output.to_string();
         self.apply_taskbar_sizing(ui, &output);
-        let filter = self.display_filter(cx);
         let current_focused = snapshot.iter().find(|w| w.is_focused).map(|w| w.id);
-        if current_focused != self.previous_focused {
+        let focus_changed = current_focused != self.previous_focused;
+        if focus_changed {
             self.clear_selection(ui);
             self.previous_focused = current_focused;
         }
-        let mut removed: BTreeSet<u64> = self.buttons.keys().copied().collect();
-        let mut new_button_added = false;
+        let added = self.sync_buttons(ui, &snapshot, cx);
+        if self.settings.proportional_button_width() {
+            self.apply_proportional_widths(ui, &snapshot, &output, cx.scale);
+        } else {
+            self.apply_uniform_widths(ui, &output);
+        }
+        if focus_changed || current_focused.is_some_and(|f| added.contains(&f)) {
+            self.scroll_to = current_focused;
+        } else if let Some(&last) = added.last() {
+            self.scroll_to = Some(last);
+        }
+        self.previous_snapshot = Some(snapshot);
+        self.update_button_audio_states(ui);
+    }
+
+    /// Creates, updates and orders the buttons for `snapshot`. Returns the windows that got a new button.
+    fn sync_buttons(&mut self, ui: &mut Ui, snapshot: &WindowSnapshot, cx: &mut Cx) -> Vec<u64> {
+        let filter = self.display_filter(cx);
         let owner = cx.module as u32 + 1;
-        let visible: Vec<&compositor::WindowInfo> = snapshot
-            .iter()
-            .filter(|w| {
-                if let Some(f) = &filter {
-                    if w.get_output().unwrap_or_default() != f {
-                        return false;
-                    }
-                }
-                !(w.app_id.is_some() && self.settings.should_ignore(w.app_id.as_deref(), w.title.as_deref(), w.workspace_id))
-            })
-            .collect();
-        for window in visible {
-            let initial_width = self.calculate_button_width(self.buttons.len() as i32 + 1, &output);
+        let initial_width = self.calculate_button_width(self.buttons.len() as i32 + 1, cx.output);
+        let mut removed: BTreeSet<u64> = self.buttons.keys().copied().collect();
+        let mut added = Vec::new();
+        let mut slot = 1;
+        for window in snapshot.iter() {
+            if filter.as_deref().is_some_and(|f| window.get_output() != Some(f))
+                || self.settings.should_ignore(window.app_id.as_deref(), window.title.as_deref(), window.workspace_id)
+            {
+                continue;
+            }
             if let Some(pid) = window.pid.and_then(|p| u32::try_from(p).ok()) {
                 self.window_pids.insert(window.id, pid);
             }
@@ -492,13 +521,13 @@ impl WindowButtons {
                 self.window_app_ids.insert(window.id, app_id.to_lowercase());
             }
             if !self.buttons.contains_key(&window.id) {
-                new_button_added = true;
+                added.push(window.id);
                 let b = self.create_button(ui, window, owner);
                 self.buttons.insert(window.id, b);
                 self.resize_for_width(ui, window.id, initial_width);
                 self.render_icon(ui, window.id, cx.scale);
             }
-            let b = self.buttons.get_mut(&window.id).unwrap();
+            let Some(b) = self.buttons.get_mut(&window.id) else { continue };
             if b.compositor_urgent != window.is_urgent {
                 b.compositor_urgent = window.is_urgent;
                 Self::sync_urgent(ui, b);
@@ -511,76 +540,66 @@ impl WindowButtons {
                 Self::sync_urgent(ui, b);
             }
             b.workspace_id = window.workspace_id;
+            b.tiled = window.layout.pos_in_scrolling_layout.is_some();
             let node = b.node;
             self.update_title(ui, window.id, window.title.as_deref(), cx);
-            if window.is_focused {
-                self.scroll_to_focused = true;
-            }
             removed.remove(&window.id);
-            let n = ui.node(self.container).children.len();
-            ui.reorder(self.container, node, n - 1);
+            if ui.child_index(self.container, node) != Some(slot) {
+                ui.reorder(self.container, node, slot);
+            }
+            slot += 1;
         }
         for wid in removed {
-            if let Some(b) = self.buttons.remove(&wid) {
-                ui.remove(b.node);
-                if self.hovered == Some(wid) {
-                    self.hovered = None;
-                }
-            }
-            self.selection.remove(&wid);
-            self.window_pids.remove(&wid);
-            self.window_app_ids.remove(&wid);
+            self.remove_button(ui, wid, cx);
         }
-        if !self.buttons.is_empty() {
-            let count = self.buttons.len() as i32;
-            let total = if self.settings.proportional_button_width() {
-                self.apply_proportional_widths(ui, &snapshot, &output, cx.scale)
-            } else {
-                let w = self.calculate_button_width(count, &output);
-                let ids: Vec<u64> = self.buttons.keys().copied().collect();
-                for id in ids {
-                    self.resize_for_width(ui, id, w);
-                }
-                w * count
-            };
-            let page = ui.scroll_metrics(self.scrolled).1 as i32;
-            let limit = self.settings.max_taskbar_width_for_output(Some(&output));
-            let available = if page > 0 { page } else { limit };
-            let fill = self.settings.fill_available_width(Some(&output));
-            let spacer = match self.settings.button_alignment() {
-                _ if fill => 0,
-                ButtonAlignment::Left => 0,
-                ButtonAlignment::Center => ((available - total) / 2).max(0),
-                ButtonAlignment::Right => (available - total).max(0),
-            };
-            ui.set_size_request(self.spacer, spacer as f32, 0.0);
-            ui.reorder(self.container, self.spacer, 0);
-        } else {
-            ui.set_size_request(self.spacer, 0.0, 0.0);
-        }
-        if new_button_added {
-            cx.timer(T_SCROLL_END, Duration::from_millis(50));
-        }
-        self.previous_snapshot = Some(snapshot);
-        self.update_button_audio_states(ui);
+        added
     }
 
-    fn apply_proportional_widths(&mut self, ui: &mut Ui, snapshot: &WindowSnapshot, output: &str, scale: f32) -> i32 {
-        if snapshot.iter().filter_map(|w| w.get_output()).any(|o| !self.output_widths.contains_key(o)) {
-            if let Ok(Ok(niri_ipc::Response::Outputs(outs))) = crate::services::niri::request(niri_ipc::Request::Outputs) {
-                self.output_widths = outs.into_iter().filter_map(|(n, o)| o.logical.map(|l| (n, l.width as i32))).collect();
+    fn remove_button(&mut self, ui: &mut Ui, wid: u64, cx: &mut Cx) {
+        let pressed = self.press.as_ref().is_some_and(|p| p.wid == wid || p.group.as_ref().is_some_and(|g| g.members.iter().any(|m| m.0 == wid)));
+        if pressed && let Some(p) = self.press.take() {
+            if let Some(b) = self.buttons.get(&p.wid) {
+                ui.set_active(b.node, false);
             }
+            if p.dragging {
+                self.end_drag_visuals(ui, &p);
+            }
+        }
+        if self.hovered == Some(wid) {
+            self.set_hovered(ui, None, cx);
+        }
+        if self.dnd_target == Some(wid) {
+            self.set_dnd_target(ui, None, cx);
+        }
+        if let Some(b) = self.buttons.remove(&wid) {
+            ui.remove(b.node);
+        }
+        self.selection.remove(&wid);
+        self.window_pids.remove(&wid);
+        self.window_app_ids.remove(&wid);
+        self.audio_window_state.remove(&wid);
+    }
+
+    fn apply_uniform_widths(&mut self, ui: &mut Ui, output: &str) {
+        let w = self.calculate_button_width(self.buttons.len() as i32, output);
+        let ids: Vec<u64> = self.buttons.keys().copied().collect();
+        for id in ids {
+            self.resize_for_width(ui, id, w);
+        }
+    }
+
+    fn apply_proportional_widths(&mut self, ui: &mut Ui, snapshot: &WindowSnapshot, output: &str, scale: f32) {
+        if snapshot.iter().filter_map(|w| w.get_output()).any(|o| !self.output_widths.contains_key(o))
+            && let Ok(Ok(niri_ipc::Response::Outputs(outs))) = crate::services::niri::request(niri_ipc::Request::Outputs)
+        {
+            self.output_widths = outs.into_iter().filter_map(|(n, o)| o.logical.map(|l| (n, l.width as i32))).collect();
         }
         let min_width = self.settings.min_button_width(Some(output));
         let max_width = self.settings.max_button_width(Some(output));
         let icon_size = self.settings.icon_size();
         let scale_icons = self.settings.proportional_icon_size();
         let min_icon = (icon_size / 3).max(6);
-        let mut total = 0;
         for w in snapshot.iter() {
-            if !self.buttons.contains_key(&w.id) {
-                continue;
-            }
             let fraction = w
                 .get_output()
                 .and_then(|o| self.output_widths.get(o))
@@ -589,19 +608,42 @@ impl WindowButtons {
                 .unwrap_or(1.0);
             let width = ((fraction * max_width as f64).round() as i32).clamp(min_width, max_width);
             let icon_dim = if scale_icons { ((fraction * icon_size as f64).round() as i32).clamp(min_icon, icon_size) } else { icon_size };
-            let b = self.buttons.get_mut(&w.id).unwrap();
+            let Some(b) = self.buttons.get_mut(&w.id) else { continue };
             if b.icon_dim != icon_dim {
                 b.icon_dim = icon_dim;
                 self.render_icon(ui, w.id, scale);
             }
             self.resize_for_width(ui, w.id, width);
-            total += width;
         }
-        total
+    }
+
+    /// Sizes the leading spacer from the laid-out buttons so they sit per `button_alignment`.
+    fn update_spacer(&mut self, ui: &mut Ui, output: &str) {
+        let mut width = 0.0;
+        if !self.buttons.is_empty() && !self.settings.fill_available_width(Some(output)) {
+            let page = ui.scroll_metrics(self.scrolled).1;
+            let (mut left, mut right) = (f32::MAX, f32::MIN);
+            for b in self.buttons.values() {
+                let a = ui.alloc(b.node);
+                left = left.min(a.x);
+                right = right.max(a.x + a.w);
+            }
+            let free = (page - (right - left).max(0.0)).max(0.0);
+            width = match self.settings.button_alignment() {
+                ButtonAlignment::Left => 0.0,
+                ButtonAlignment::Center => (free / 2.0).floor(),
+                ButtonAlignment::Right => free.floor(),
+            };
+        }
+        if (ui.node(self.spacer).size_request.0 - width).abs() >= 1.0 {
+            ui.set_size_request(self.spacer, width, 0.0);
+        }
     }
 
     fn update_button_audio_states(&mut self, ui: &mut Ui) {
-        let cfg = self.settings.audio_indicator().clone();
+        if !self.settings.audio_indicator().enabled {
+            return;
+        }
         let mut pid_to_windows: HashMap<u32, Vec<u64>> = HashMap::new();
         for (&wid, &pid) in &self.window_pids {
             pid_to_windows.entry(pid).or_default().push(wid);
@@ -623,14 +665,14 @@ impl WindowButtons {
                 updates.push((*wid, Vec::new()));
                 continue;
             };
-            let siblings = pid_to_windows.get(&pid).map_or(1, |v| v.len());
-            let show = if siblings <= 1 || self.audio_window_state.contains(wid) {
+            let siblings: &[u64] = pid_to_windows.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+            let show = if siblings.len() <= 1 || self.audio_window_state.contains(wid) {
                 true
-            } else if pid_to_windows.get(&pid).is_some_and(|ws| ws.iter().any(|w| self.audio_window_state.contains(w))) {
+            } else if siblings.iter().any(|w| self.audio_window_state.contains(w)) {
                 false
             } else {
-                let focused_has_pid = self.previous_focused.and_then(|f| self.window_pids.get(&f)).is_some_and(|fp| *fp == pid);
-                !focused_has_pid || Some(*wid) == self.previous_focused
+                let chosen = self.previous_focused.filter(|f| siblings.contains(f)).or_else(|| siblings.iter().copied().min());
+                chosen == Some(*wid)
             };
             if show {
                 updates.push((*wid, inputs.clone()));
@@ -640,11 +682,9 @@ impl WindowButtons {
             }
         }
         self.audio_window_state = showing;
-        if !cfg.enabled {
-            return;
-        }
+        let cfg = self.settings.audio_indicator();
         for (wid, inputs) in updates {
-            let b = self.buttons.get_mut(&wid).unwrap();
+            let Some(b) = self.buttons.get_mut(&wid) else { continue };
             if inputs.is_empty() {
                 ui.set_visible(b.audio_box, false);
                 b.audio_inputs.clear();
@@ -691,7 +731,6 @@ impl WindowButtons {
         let mapped = self.settings.notifications_app_map(entry).unwrap_or(entry).to_string();
         let lower = mapped.to_lowercase();
         let suffix = mapped.split('.').next_back().unwrap_or_default().to_lowercase();
-        let mut exact = false;
         let mut fuzzy_matches = Vec::new();
         let mut exact_ids = Vec::new();
         for w in windows.iter() {
@@ -699,23 +738,16 @@ impl WindowButtons {
             if app == mapped {
                 if self.buttons.contains_key(&w.id) {
                     exact_ids.push(w.id);
-                    exact = true;
                 }
-            } else if fuzzy {
-                if app.to_lowercase() == lower {
-                    fuzzy_matches.push(w.id);
-                } else if app.contains('.') && app.split('.').next_back().is_some_and(|s| s.to_lowercase() == suffix) {
-                    fuzzy_matches.push(w.id);
-                }
+            } else if fuzzy
+                && (app.to_lowercase() == lower || (app.contains('.') && app.split('.').next_back().is_some_and(|s| s.to_lowercase() == suffix)))
+            {
+                fuzzy_matches.push(w.id);
             }
         }
-        for id in exact_ids {
+        let ids = if exact_ids.is_empty() { fuzzy_matches } else { exact_ids };
+        for id in ids {
             self.mark_urgent(ui, id);
-        }
-        if !exact {
-            for id in fuzzy_matches {
-                self.mark_urgent(ui, id);
-            }
         }
     }
 
@@ -731,6 +763,12 @@ impl WindowButtons {
         let hit = hit?;
         let chain = ui.ancestors(hit);
         self.buttons.iter().find(|(_, b)| b.node == hit || chain.contains(&b.node)).map(|(id, _)| *id)
+    }
+
+    fn arrow_at(&self, ui: &Ui, hit: Option<NodeId>) -> Option<NodeId> {
+        let hit = hit?;
+        let chain = ui.ancestors(hit);
+        [self.left_arrow, self.right_arrow].into_iter().find(|n| hit == *n || chain.contains(n))
     }
 
     fn in_audio_box(&self, ui: &Ui, hit: Option<NodeId>, wid: u64) -> bool {
@@ -797,6 +835,103 @@ impl WindowButtons {
         }
     }
 
+    fn press_left(&mut self, ui: &mut Ui, wid: u64, focused: bool, x: f32, cx: &mut Cx) {
+        self.skip_clicked = false;
+        let modifier = check_modifier(self.settings.multi_select_modifier());
+        let node = self.buttons[&wid].node;
+        if modifier {
+            self.skip_clicked = true;
+            if self.selection.remove(&wid) {
+                ui.remove_class(node, "selected");
+            } else {
+                self.selection.insert(wid);
+                ui.add_class(node, "selected");
+            }
+        } else if self.settings.left_click_focus_on_press() && !focused {
+            self.skip_clicked = true;
+            self.clear_selection(ui);
+            let actions = self.click_actions(wid, cx);
+            self.execute_click_action(ui, wid, &actions.left_click_unfocused);
+        }
+        let Some(node) = self.buttons.get(&wid).map(|b| b.node) else { return };
+        ui.set_active(node, true);
+        let slot = ui.child_index(self.container, node).unwrap_or(0) as i32;
+        let offset = if modifier { 0.0 } else { x - ui.alloc(node).x };
+        let mut p = Press { wid, start: (self.container_x(ui, x), slot, offset), group: None, dragging: false, committed_offset: 0, ghost: None };
+        if !modifier {
+            p.group = self.build_drag_group(ui, wid);
+            if p.group.is_none() && !self.selection.is_empty() && !self.selection.contains(&wid) {
+                self.clear_selection(ui);
+            }
+        }
+        self.press = Some(p);
+    }
+
+    fn press_other(&mut self, ui: &mut Ui, button: Button, wid: u64, focused: bool, serial: u32, cx: &mut Cx) {
+        if button == Button::Right && !self.selection.is_empty() {
+            self.display_multi_select_menu(serial, cx);
+            return;
+        }
+        let actions = self.click_actions(wid, cx);
+        let action = match (button, focused) {
+            (Button::Middle, true) => actions.middle_click_focused,
+            (Button::Middle, false) => actions.middle_click_unfocused,
+            (_, true) => actions.right_click_focused,
+            (_, false) => actions.right_click_unfocused,
+        };
+        if action.is_menu() {
+            self.display_context_menu(wid, serial, cx);
+        } else {
+            self.execute_click_action(ui, wid, &action);
+        }
+    }
+
+    fn release_left(&mut self, ui: &mut Ui, hit: Option<NodeId>, over: Option<u64>, cx: &mut Cx) {
+        if let Some(arrow) = self.arrow_press.take() {
+            ui.set_active(arrow, false);
+            if self.arrow_at(ui, hit) == Some(arrow) {
+                let (value, page, upper) = ui.scroll_metrics(self.scrolled);
+                let target = if arrow == self.left_arrow { (value - page).max(0.0) } else { (value + page).min(upper - page) };
+                self.smooth_scroll_to(ui, target, cx);
+            }
+            return;
+        }
+        let Some(wid) = self.press.as_ref().map(|p| p.wid) else { return };
+        self.finish_drag(ui, true, cx);
+        if over == Some(wid) && self.buttons.contains_key(&wid) {
+            self.on_clicked(ui, wid, cx);
+        }
+    }
+
+    fn on_scroll(&mut self, ui: &mut Ui, hit: Option<NodeId>, over: Option<u64>, delta: f64, discrete: bool, cx: &mut Cx) {
+        let Some(wid) = over else {
+            if hit.is_some_and(|h| h == self.container || ui.ancestors(h).contains(&self.container)) {
+                self.scroll_by(ui, delta as f32);
+            }
+            return;
+        };
+        let actions = self.click_actions(wid, cx);
+        let action = if delta < -0.01 {
+            actions.scroll_up
+        } else if delta > 0.01 {
+            actions.scroll_down
+        } else {
+            return;
+        };
+        if action.is_none() {
+            self.scroll_by(ui, delta as f32);
+            return;
+        }
+        if !discrete {
+            self.scroll_acc += delta;
+            if self.scroll_acc.abs() < 1.0 {
+                return;
+            }
+            self.scroll_acc = 0.0;
+        }
+        self.execute_click_action(ui, wid, &action);
+    }
+
     fn build_drag_group(&self, ui: &Ui, wid: u64) -> Option<DragGroup> {
         if self.selection.len() < 2 || !self.selection.contains(&wid) {
             return None;
@@ -837,9 +972,8 @@ impl WindowButtons {
         x - ui.alloc(self.container).x
     }
 
-    fn update_ghost(&self, ui: &mut Ui, p: &Press, cx_pos: f32) {
+    fn update_ghost(&self, ui: &mut Ui, p: &Press, btn_w: f32, cx_pos: f32) {
         let Some(ghost) = &p.ghost else { return };
-        let btn_w = ui.alloc(self.buttons[&p.wid].node).w;
         let anchor = p.group.as_ref().map_or(0, |g| g.anchor_index) as f32;
         let gx = (cx_pos - p.start.2 - anchor * btn_w).max(0.0);
         let ca = ui.alloc(self.container);
@@ -851,83 +985,131 @@ impl WindowButtons {
     fn drag_motion(&mut self, ui: &mut Ui, x: f32, cx: &mut Cx) {
         let cpos = self.container_x(ui, x);
         let Some(mut p) = self.press.take() else { return };
-        let node = self.buttons[&p.wid].node;
-        if !p.dragging {
-            if (cpos - p.start.0).abs() > 5.0 {
-                p.dragging = true;
-                self.skip_clicked = true;
-                ui.set_active(node, false);
-                let n = ui.node(self.container).children.len() as i32;
-                let group_len = p.group.as_ref().map_or(1, |g| g.members.len() as i32);
-                let anchor = p.group.as_ref().map_or(0, |g| g.anchor_index as i32);
-                if let Some(g) = &p.group {
-                    let first = (p.start.1 - anchor).clamp(1, (n - group_len).max(1));
-                    Self::reorder_group(ui, self.container, g, first);
-                    p.start.1 = first + anchor;
-                }
-                ui.layout(cx.te, cx.now);
-                let a = ui.alloc(node);
-                let s = ui.scale;
-                let members: Vec<NodeId> = match &p.group {
-                    Some(g) => g.members.iter().map(|m| m.1).collect(),
-                    None => vec![node],
-                };
-                if let Some(mut composite) = Pixmap::new(((a.w * group_len as f32) * s).ceil().max(1.0) as u32, (a.h * s).ceil().max(1.0) as u32) {
-                    for (i, m) in members.iter().enumerate() {
-                        if let Some(pm) = ui.snapshot(*m, cx.te, cx.now) {
-                            composite.draw_pixmap(
-                                ((i as f32 * a.w) * s).round() as i32,
-                                0,
-                                pm.as_ref(),
-                                &tiny_skia::PixmapPaint::default(),
-                                tiny_skia::Transform::identity(),
-                                None,
-                            );
-                        }
-                    }
-                    p.ghost = Some(Rc::new(composite));
-                }
-                for m in members {
-                    ui.set_opacity_override(m, 0.0);
-                }
-            }
+        let Some(node) = self.buttons.get(&p.wid).map(|b| b.node) else { return };
+        if !p.dragging && (cpos - p.start.0).abs() > 5.0 {
+            self.start_drag(ui, &mut p, node, cx);
         }
         if p.dragging {
-            let btn_w = ui.alloc(node).w;
-            if btn_w > 0.0 {
-                self.update_ghost(ui, &p, cpos);
-                let group_len = p.group.as_ref().map_or(1, |g| g.members.len() as i32);
-                let anchor = p.group.as_ref().map_or(0, |g| g.anchor_index as i32);
-                let raw = (cpos - p.start.0) / btn_w;
-                let current = p.committed_offset;
-                let hysteresis = 5.0 / btn_w;
-                let slot = if raw > current as f32 + 0.5 {
-                    (raw + 0.5).floor() as i32
-                } else if raw < current as f32 - 0.5 {
-                    (raw - 0.5).ceil() as i32
-                } else {
-                    current
-                };
-                if slot != current {
-                    let threshold = if slot > current { current as f32 + 0.5 + hysteresis } else { current as f32 - 0.5 - hysteresis };
-                    let crossed = if slot > current { raw >= threshold } else { raw <= threshold };
-                    if crossed {
-                        p.committed_offset = slot;
-                        let n = ui.node(self.container).children.len() as i32;
-                        if let Some(g) = &p.group {
-                            let first = (p.start.1 + slot - anchor).clamp(1, (n - group_len).max(1));
-                            Self::reorder_group(ui, self.container, g, first);
-                        } else {
-                            let target = (p.start.1 + slot).clamp(1, (n - 1).max(1));
-                            if ui.child_index(self.container, node) != Some(target as usize) {
-                                ui.reorder(self.container, node, target as usize);
-                            }
-                        }
-                    }
-                }
-            }
+            self.move_drag(ui, &mut p, node, cpos);
         }
         self.press = Some(p);
+    }
+
+    fn start_drag(&mut self, ui: &mut Ui, p: &mut Press, node: NodeId, cx: &mut Cx) {
+        p.dragging = true;
+        self.skip_clicked = true;
+        ui.set_active(node, false);
+        // Buttons may have been reordered by window updates since the press.
+        p.start.1 = ui.child_index(self.container, node).unwrap_or(0) as i32;
+        if p.group.is_some() {
+            p.group = self.build_drag_group(ui, p.wid);
+        }
+        let n = ui.node(self.container).children.len() as i32;
+        let group_len = p.group.as_ref().map_or(1, |g| g.members.len() as i32);
+        let anchor = p.group.as_ref().map_or(0, |g| g.anchor_index as i32);
+        if let Some(g) = &p.group {
+            let first = (p.start.1 - anchor).clamp(1, (n - group_len).max(1));
+            Self::reorder_group(ui, self.container, g, first);
+            p.start.1 = first + anchor;
+        }
+        ui.layout(cx.te, cx.now);
+        let a = ui.alloc(node);
+        let s = ui.scale;
+        let members: Vec<NodeId> = match &p.group {
+            Some(g) => g.members.iter().map(|m| m.1).collect(),
+            None => vec![node],
+        };
+        if let Some(mut composite) = Pixmap::new(((a.w * group_len as f32) * s).ceil().max(1.0) as u32, (a.h * s).ceil().max(1.0) as u32) {
+            for (i, m) in members.iter().enumerate() {
+                if let Some(pm) = ui.snapshot(*m, cx.te, cx.now) {
+                    composite.draw_pixmap(
+                        ((i as f32 * a.w) * s).round() as i32,
+                        0,
+                        pm.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+            }
+            p.ghost = Some(Rc::new(composite));
+        }
+        for m in members {
+            ui.set_opacity_override(m, 0.0);
+        }
+    }
+
+    fn move_drag(&mut self, ui: &mut Ui, p: &mut Press, node: NodeId, cpos: f32) {
+        let btn_w = ui.alloc(node).w;
+        if btn_w <= 0.0 {
+            return;
+        }
+        self.update_ghost(ui, p, btn_w, cpos);
+        let group_len = p.group.as_ref().map_or(1, |g| g.members.len() as i32);
+        let anchor = p.group.as_ref().map_or(0, |g| g.anchor_index as i32);
+        let raw = (cpos - p.start.0) / btn_w;
+        let current = p.committed_offset;
+        let hysteresis = 5.0 / btn_w;
+        let slot = if raw > current as f32 + 0.5 {
+            (raw + 0.5).floor() as i32
+        } else if raw < current as f32 - 0.5 {
+            (raw - 0.5).ceil() as i32
+        } else {
+            current
+        };
+        if slot == current {
+            return;
+        }
+        let threshold = if slot > current { current as f32 + 0.5 + hysteresis } else { current as f32 - 0.5 - hysteresis };
+        let crossed = if slot > current { raw >= threshold } else { raw <= threshold };
+        if !crossed {
+            return;
+        }
+        p.committed_offset = slot;
+        let n = ui.node(self.container).children.len() as i32;
+        if let Some(g) = &p.group {
+            let first = (p.start.1 + slot - anchor).clamp(1, (n - group_len).max(1));
+            Self::reorder_group(ui, self.container, g, first);
+        } else {
+            let target = (p.start.1 + slot).clamp(1, (n - 1).max(1));
+            if ui.child_index(self.container, node) != Some(target as usize) {
+                ui.reorder(self.container, node, target as usize);
+            }
+        }
+    }
+
+    fn end_drag_visuals(&self, ui: &mut Ui, p: &Press) {
+        ui.overlay = None;
+        ui.needs_redraw = true;
+        let nodes: Vec<NodeId> = match &p.group {
+            Some(g) => g.members.iter().map(|m| m.1).collect(),
+            None => self.buttons.get(&p.wid).map(|b| b.node).into_iter().collect(),
+        };
+        for n in nodes {
+            if ui.exists(n) {
+                ui.set_opacity_override(n, 1.0);
+            }
+        }
+    }
+
+    /// For each of `movers` (tiled windows), in button order: the window whose column it should
+    /// follow, i.e. the nearest tiled button before it on the same workspace (`None`: first column).
+    fn placement_plan(&self, ui: &Ui, movers: &[u64]) -> Vec<(u64, Option<u64>)> {
+        let by_node: HashMap<NodeId, u64> = self.buttons.iter().map(|(w, b)| (b.node, *w)).collect();
+        let order: Vec<u64> = ui.node(self.container).children.iter().filter_map(|n| by_node.get(n).copied()).collect();
+        let mut plan = Vec::new();
+        for (i, wid) in order.iter().enumerate() {
+            let b = &self.buttons[wid];
+            if !movers.contains(wid) || !b.tiled {
+                continue;
+            }
+            let after = order[..i].iter().rev().find(|w| {
+                let o = &self.buttons[*w];
+                o.tiled && o.workspace_id == b.workspace_id
+            });
+            plan.push((*wid, after.copied()));
+        }
+        plan
     }
 
     fn finish_drag(&mut self, ui: &mut Ui, commit: bool, cx: &mut Cx) {
@@ -938,43 +1120,39 @@ impl WindowButtons {
         if !p.dragging {
             return;
         }
-        ui.overlay = None;
-        ui.needs_redraw = true;
-        match &p.group {
-            Some(g) => g.members.iter().for_each(|m| ui.set_opacity_override(m.1, 1.0)),
-            None => {
-                if let Some(b) = self.buttons.get(&p.wid) {
-                    ui.set_opacity_override(b.node, 1.0);
-                }
-            }
-        }
+        self.end_drag_visuals(ui, &p);
+        let mut pending = false;
         if commit {
-            let keep_stacked = check_modifier(self.settings.multi_select_modifier());
-            if let Some(g) = &p.group {
-                let moves: Vec<(u64, usize)> =
-                    g.members.iter().map(|(w, n)| (*w, ui.child_index(self.container, *n).unwrap_or(1).max(1))).collect();
-                std::thread::spawn(move || {
-                    if let Err(e) = CompositorClient.reposition_windows_group(&moves, keep_stacked) {
-                        tracing::error!("group reposition failed: {}", e);
-                    }
-                });
+            let movers: Vec<u64> = match &p.group {
+                Some(g) => g.members.iter().map(|m| m.0).collect(),
+                None => self
+                    .buttons
+                    .get(&p.wid)
+                    .filter(|b| ui.child_index(self.container, b.node) != Some(p.start.1 as usize))
+                    .map(|_| p.wid)
+                    .into_iter()
+                    .collect(),
+            };
+            let plan = self.placement_plan(ui, &movers);
+            if p.group.is_some() {
                 self.clear_selection(ui);
-            } else if let Some(b) = self.buttons.get(&p.wid) {
-                let final_slot = ui.child_index(self.container, b.node).unwrap_or(0) as i32;
-                let delta = final_slot - p.start.1;
-                if delta != 0 {
-                    let wid = p.wid;
-                    std::thread::spawn(move || {
-                        if let Err(e) = CompositorClient.reposition_window(wid, delta, keep_stacked) {
-                            tracing::error!("reposition failed: {}", e);
-                        }
-                    });
-                }
+            }
+            if !plan.is_empty() {
+                pending = true;
+                let keep_stacked = check_modifier(self.settings.multi_select_modifier());
+                let (tx, id) = (cx.tx.clone(), self.id);
+                std::thread::spawn(move || {
+                    if let Err(e) = CompositorClient.place_windows(&plan, keep_stacked) {
+                        tracing::error!("reposition failed: {}", e);
+                    }
+                    let _ = tx.send(Msg::Module(id, Box::new(DragDone)));
+                });
             }
         }
+        // Restore the compositor's order unless niri is about to report the new one.
         let snapshot = match self.deferred_snapshot.take() {
             Some(s) => Some(s),
-            None if !commit => self.previous_snapshot.clone(),
+            None if !pending => self.previous_snapshot.clone(),
             None => None,
         };
         if let Some(s) = snapshot {
@@ -986,6 +1164,7 @@ impl WindowButtons {
         if self.hovered == wid {
             return;
         }
+        self.scroll_acc = 0.0;
         if let Some(old) = self.hovered.take() {
             if let Some(t) = self.tooltip_timer.take() {
                 cx.cancel_timer(T_TOOLTIP | t);
@@ -995,11 +1174,11 @@ impl WindowButtons {
                 cx.requests.push(Request::HideTooltip);
             }
         }
-        if let Some(new) = wid {
-            if self.settings.show_tooltip() {
-                self.tooltip_timer = Some(new);
-                cx.timer(T_TOOLTIP | new, Duration::from_millis(self.settings.tooltip_delay() as u64));
-            }
+        if let Some(new) = wid
+            && self.settings.show_tooltip()
+        {
+            self.tooltip_timer = Some(new);
+            cx.timer(T_TOOLTIP | new, Duration::from_millis(self.settings.tooltip_delay() as u64));
         }
         self.hovered = wid;
     }
@@ -1017,10 +1196,8 @@ impl WindowButtons {
                 cx.cancel_timer(T_DND | t);
             }
         }
-        if let Some(new) = wid {
-            if let Some(b) = self.buttons.get(&new) {
-                ui.set_drop(b.node, true);
-            }
+        if let Some(b) = wid.and_then(|w| self.buttons.get(&w)) {
+            ui.set_drop(b.node, true);
         }
         self.dnd_target = wid;
     }
@@ -1040,6 +1217,22 @@ impl WindowButtons {
         }
         self.smooth = Some((start, target, Instant::now()));
         cx.timer(T_SMOOTH, Duration::from_millis(16));
+    }
+
+    fn scroll_into_view(&mut self, ui: &mut Ui, wid: u64) {
+        let Some(b) = self.buttons.get(&wid) else { return };
+        let a = ui.alloc(b.node);
+        let ca = ui.alloc(self.container);
+        let (value, page, _) = ui.scroll_metrics(self.scrolled);
+        let bx = a.x - ca.x;
+        let right = bx + a.w;
+        if bx < value {
+            self.smooth = None;
+            ui.set_scroll(self.scrolled, bx);
+        } else if right > value + page {
+            self.smooth = None;
+            ui.set_scroll(self.scrolled, right - page);
+        }
     }
 }
 
@@ -1083,7 +1276,7 @@ impl Module for WindowButtons {
         self.spacer = ui.add_box(self.container, "box", false);
         ui.set_size_request(self.spacer, 0.0, 0.0);
         self.right_arrow = make_arrow(ui, self.settings.scroll_arrow_right(), "scroll-arrow-right", cursor);
-        self.root = root;
+        self.main = main;
         let output = cx.output.to_string();
         self.apply_taskbar_sizing(ui, &output);
         self.audio = cx.shared.pulse.clone();
@@ -1092,6 +1285,15 @@ impl Module for WindowButtons {
         let snap = tracker.snapshot(self.settings.only_current_workspace());
         self.tracker = Some(tracker);
         if let Some(s) = snap {
+            self.handle_window_update(ui, s, cx);
+        }
+    }
+
+    fn message(&mut self, ui: &mut Ui, msg: Box<dyn Any + Send>, cx: &mut Cx) {
+        if msg.is::<DragDone>()
+            && self.press.as_ref().is_none_or(|p| !p.dragging)
+            && let Some(s) = self.previous_snapshot.clone()
+        {
             self.handle_window_update(ui, s, cx);
         }
     }
@@ -1111,8 +1313,10 @@ impl Module for WindowButtons {
                 self.tracker = Some(WindowTracker::new());
             }
             Msg::Pulse(st) => {
-                self.audio = st.clone();
-                self.update_button_audio_states(ui);
+                if self.settings.audio_indicator().enabled {
+                    self.audio = st.clone();
+                    self.update_button_audio_states(ui);
+                }
             }
             Msg::Notification(n) => self.handle_notification(ui, n, cx),
             _ => {}
@@ -1125,166 +1329,72 @@ impl Module for WindowButtons {
             PEv::Motion { x, .. } => {
                 if self.press.is_some() {
                     self.drag_motion(ui, *x, cx);
-                    if let Some(p) = &self.press {
-                        if !p.dragging {
-                            let node = self.buttons[&p.wid].node;
-                            ui.set_active(node, over == Some(p.wid));
-                        }
-                    }
                 }
-                if self.press.is_none() || !self.press.as_ref().is_some_and(|p| p.dragging) {
-                    self.set_hovered(ui, over, cx);
+                match &self.press {
+                    Some(p) if p.dragging => {}
+                    Some(p) => {
+                        if let Some(b) = self.buttons.get(&p.wid) {
+                            ui.set_active(b.node, over == Some(p.wid));
+                        }
+                        self.set_hovered(ui, over, cx);
+                    }
+                    None => self.set_hovered(ui, over, cx),
                 }
             }
             PEv::Leave => {
                 if self.press.is_some() {
                     self.finish_drag(ui, false, cx);
                 }
-                self.set_hovered(ui, None, cx);
-                if self.dnd_target.is_some() {
-                    self.set_dnd_target(ui, None, cx);
+                if let Some(arrow) = self.arrow_press.take() {
+                    ui.set_active(arrow, false);
                 }
+                self.set_hovered(ui, None, cx);
+                self.set_dnd_target(ui, None, cx);
             }
             PEv::Press { button, x, serial, .. } => {
-                let on_arrow = |n: NodeId| hit.is_some_and(|h| h == n || ui.ancestors(h).contains(&n));
-                if *button == Button::Left && (on_arrow(self.left_arrow) || on_arrow(self.right_arrow)) {
-                    let arrow = if on_arrow(self.left_arrow) { self.left_arrow } else { self.right_arrow };
+                if *button == Button::Left
+                    && let Some(arrow) = self.arrow_at(ui, hit)
+                {
                     if crate::css::style::Dom::state(ui, arrow) & crate::css::style::ST_DISABLED == 0 {
                         ui.set_active(arrow, true);
-                        self.other_press = Some((Button::Left, arrow));
+                        self.arrow_press = Some(arrow);
                     }
                     return;
                 }
                 let Some(wid) = over else { return };
-                if self.in_audio_box(ui, hit, wid) && *button == Button::Left {
+                if *button == Button::Left && self.in_audio_box(ui, hit, wid) {
                     let cfg = self.settings.audio_indicator();
                     if cfg.enabled && cfg.clickable {
-                        let inputs = self.buttons[&wid].audio_inputs.clone();
+                        let inputs = &self.buttons[&wid].audio_inputs;
                         if !inputs.is_empty() {
-                            crate::services::pulse::toggle_sink_inputs(&inputs);
+                            crate::services::pulse::toggle_sink_inputs(inputs);
                         }
                         return;
                     }
                 }
                 let focused = ui.has_class(self.buttons[&wid].node, "focused");
                 match button {
-                    Button::Left => {
-                        self.skip_clicked = false;
-                        let modifier = check_modifier(self.settings.multi_select_modifier());
-                        if modifier {
-                            self.skip_clicked = true;
-                            let node = self.buttons[&wid].node;
-                            if self.selection.remove(&wid) {
-                                ui.remove_class(node, "selected");
-                            } else {
-                                self.selection.insert(wid);
-                                ui.add_class(node, "selected");
-                            }
-                        } else if self.settings.left_click_focus_on_press() && !focused {
-                            self.skip_clicked = true;
-                            self.clear_selection(ui);
-                            let actions = self.click_actions(wid, cx);
-                            self.execute_click_action(ui, wid, &actions.left_click_unfocused);
-                        }
-                        let node = self.buttons[&wid].node;
-                        ui.set_active(node, true);
-                        let mut p = Press { wid, start: (0.0, 0, 0.0), group: None, dragging: false, committed_offset: 0, ghost: None };
-                        if !modifier {
-                            let slot = ui.child_index(self.container, node).unwrap_or(0) as i32;
-                            p.start = (self.container_x(ui, *x), slot, *x - ui.alloc(node).x);
-                            p.group = self.build_drag_group(ui, wid);
-                            if p.group.is_none() && !self.selection.is_empty() && !self.selection.contains(&wid) {
-                                self.clear_selection(ui);
-                            }
-                        } else {
-                            p.start = (self.container_x(ui, *x), ui.child_index(self.container, node).unwrap_or(0) as i32, 0.0);
-                        }
-                        self.press = Some(p);
-                    }
-                    Button::Middle => {
-                        let actions = self.click_actions(wid, cx);
-                        let action = if focused { actions.middle_click_focused } else { actions.middle_click_unfocused };
-                        if action.is_menu() {
-                            self.display_context_menu(wid, *serial, cx);
-                        } else {
-                            self.execute_click_action(ui, wid, &action);
-                        }
-                    }
-                    Button::Right => {
-                        if !self.selection.is_empty() {
-                            self.display_multi_select_menu(*serial, cx);
-                        } else {
-                            let actions = self.click_actions(wid, cx);
-                            let action = if focused { actions.right_click_focused } else { actions.right_click_unfocused };
-                            if action.is_menu() {
-                                self.display_context_menu(wid, *serial, cx);
-                            } else {
-                                self.execute_click_action(ui, wid, &action);
-                            }
-                        }
-                    }
+                    Button::Left => self.press_left(ui, wid, focused, *x, cx),
+                    Button::Middle | Button::Right => self.press_other(ui, *button, wid, focused, *serial, cx),
                     _ => {}
                 }
             }
-            PEv::Release { button: Button::Left, .. } => {
-                if let Some((_, arrow)) = self.other_press.take() {
-                    ui.set_active(arrow, false);
-                    let on = hit.is_some_and(|h| h == arrow || ui.ancestors(h).contains(&arrow));
-                    if on {
-                        let (value, page, upper) = ui.scroll_metrics(self.scrolled);
-                        let target = if arrow == self.left_arrow { (value - page).max(0.0) } else { (value + page).min(upper - page) };
-                        self.smooth_scroll_to(ui, target, cx);
-                    }
-                    return;
-                }
-                let Some(p) = &self.press else { return };
-                let wid = p.wid;
-                let modifier_press = p.start.2 == 0.0 && p.group.is_none() && self.skip_clicked && !p.dragging;
-                let _ = modifier_press;
-                let inside = over == Some(wid);
-                self.finish_drag(ui, true, cx);
-                if inside && self.buttons.contains_key(&wid) {
-                    self.on_clicked(ui, wid, cx);
-                } else if self.skip_clicked && !self.buttons.contains_key(&wid) {
-                    self.skip_clicked = false;
-                }
+            PEv::Release { button: Button::Left, .. } => self.release_left(ui, hit, over, cx),
+            PEv::Scroll { dx, dy, discrete } => {
+                let delta = if dx.abs() > dy.abs() { *dx } else { *dy };
+                self.on_scroll(ui, hit, over, delta, *discrete, cx);
             }
-            PEv::Scroll { dx, dy, .. } => {
-                let delta = if dx.abs() > dy.abs() { *dx } else { *dy } as f32;
-                match over {
-                    Some(wid) => {
-                        let actions = self.click_actions(wid, cx);
-                        let action = if delta < -0.01 {
-                            actions.scroll_up
-                        } else if delta > 0.01 {
-                            actions.scroll_down
-                        } else {
-                            return;
-                        };
-                        if !action.is_none() {
-                            self.execute_click_action(ui, wid, &action);
-                        } else {
-                            self.scroll_by(ui, delta);
-                        }
-                    }
-                    None => {
-                        let in_container = hit.is_some_and(|h| h == self.container || ui.ancestors(h).contains(&self.container));
-                        if in_container {
-                            self.scroll_by(ui, delta);
-                        }
-                    }
-                }
-            }
-            PEv::DndMotion { .. } => {
+            PEv::DndMotion => {
                 self.set_dnd_target(ui, over, cx);
-                if let Some(wid) = over {
-                    if self.settings.drag_hover_focus() && self.dnd_timer.is_none() {
-                        if let Some(b) = self.buttons.get(&wid) {
-                            ui.add_class(b.node, "drag-over");
-                        }
-                        self.dnd_timer = Some(wid);
-                        cx.timer(T_DND | wid, Duration::from_millis(self.settings.drag_hover_focus_delay() as u64));
+                if let Some(wid) = over
+                    && self.settings.drag_hover_focus()
+                    && self.dnd_timer.is_none()
+                {
+                    if let Some(b) = self.buttons.get(&wid) {
+                        ui.add_class(b.node, "drag-over");
                     }
+                    self.dnd_timer = Some(wid);
+                    cx.timer(T_DND | wid, Duration::from_millis(self.settings.drag_hover_focus_delay() as u64));
                 }
             }
             PEv::DndLeave => self.set_dnd_target(ui, None, cx),
@@ -1298,23 +1408,19 @@ impl Module for WindowButtons {
             T_TOOLTIP => {
                 if self.tooltip_timer == Some(wid) {
                     self.tooltip_timer = None;
-                    if let Some(b) = self.buttons.get(&wid) {
-                        if let Some(t) = &b.title {
-                            ui.node_mut(b.node).tooltip = Some(crate::markup::escape(t));
-                            cx.requests.push(Request::TooltipNow);
-                        }
+                    if let Some(b) = self.buttons.get(&wid)
+                        && let Some(t) = &b.title
+                    {
+                        ui.node_mut(b.node).tooltip = Some(crate::markup::escape(t));
+                        cx.requests.push(Request::TooltipNow);
                     }
                 }
             }
             T_DND => {
+                // `dnd_timer` stays set so hovering on doesn't refocus until the target changes.
                 if self.dnd_timer == Some(wid) {
-                    self.dnd_timer = None;
                     run_window_action(wid, WindowAction::FocusWindow);
                 }
-            }
-            T_SCROLL_END => {
-                let (_, page, upper) = ui.scroll_metrics(self.scrolled);
-                ui.set_scroll(self.scrolled, (upper - page).max(0.0));
             }
             T_SMOOTH => {
                 if let Some((start, target, t0)) = self.smooth {
@@ -1364,21 +1470,27 @@ impl Module for WindowButtons {
         for id in ids {
             self.render_icon(ui, id, cx.scale);
         }
-        if std::mem::take(&mut self.scroll_to_focused) {
-            if let Some(b) = self.buttons.values().find(|b| b.focused) {
-                let a = ui.alloc(b.node);
-                let ca = ui.alloc(self.container);
-                let (value, page, _) = ui.scroll_metrics(self.scrolled);
-                let bx = a.x - ca.x;
-                let right = bx + a.w;
-                if bx < value {
-                    ui.set_scroll(self.scrolled, bx);
-                } else if right > value + page {
-                    ui.set_scroll(self.scrolled, right - page);
-                }
+        let output = cx.output.to_string();
+        let viewport = ui.alloc(self.main).w.round() as i32;
+        if viewport != self.viewport {
+            self.viewport = viewport;
+            if !self.settings.proportional_button_width() && !self.settings.fill_available_width(Some(&output)) {
+                self.apply_uniform_widths(ui, &output);
             }
         }
-        let (value, page, upper) = ui.scroll_metrics(self.scrolled);
+        self.update_spacer(ui, &output);
+        if ui.is_layout_dirty() {
+            return;
+        }
+        if let Some(wid) = self.scroll_to.take() {
+            self.scroll_into_view(ui, wid);
+        }
+        let (mut value, page, upper) = ui.scroll_metrics(self.scrolled);
+        let max = (upper - page).max(0.0);
+        if value > max + 0.5 && self.smooth.is_none() {
+            ui.set_scroll(self.scrolled, max);
+            value = max;
+        }
         let overflow = upper > page + 0.5;
         ui.set_visible(self.left_arrow, overflow);
         ui.set_visible(self.right_arrow, overflow);
@@ -1386,6 +1498,5 @@ impl Module for WindowButtons {
             ui.set_disabled(self.left_arrow, value < 0.5);
             ui.set_disabled(self.right_arrow, value >= upper - page - 0.5);
         }
-        let _ = self.root;
     }
 }

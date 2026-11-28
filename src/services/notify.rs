@@ -22,20 +22,24 @@ pub fn start(tx: Sender) {
         .spawn(move || {
             let mut backoff = 1u64;
             loop {
+                let started = Instant::now();
                 match run(&tx) {
-                    Ok(()) => return,
-                    Err(e) => {
-                        tracing::warn!(%e, backoff, "notification monitor error, reconnecting");
-                        std::thread::sleep(Duration::from_secs(backoff));
-                        backoff = (backoff * 2).min(30);
-                    }
+                    Ok(true) => return,
+                    Ok(false) => tracing::warn!(backoff, "notification monitor disconnected, reconnecting"),
+                    Err(e) => tracing::warn!(%e, backoff, "notification monitor error, reconnecting"),
                 }
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = 1;
+                }
+                std::thread::sleep(Duration::from_secs(backoff));
+                backoff = (backoff * 2).min(30);
             }
         })
         .ok();
 }
 
-fn run(tx: &Sender) -> zbus::Result<()> {
+/// Monitors until the connection ends; Ok(true) when the bar has gone away.
+fn run(tx: &Sender) -> zbus::Result<bool> {
     let api_conn = Connection::session()?;
     let api = DBusProxy::new(&api_conn)?;
     let mon_conn = Connection::session()?;
@@ -103,11 +107,11 @@ fn run(tx: &Sender) -> zbus::Result<()> {
                 });
                 let data = NotificationData { process_id: process_id.map(i64::from).or(sender_pid), desktop_entry };
                 if tx.send(Msg::Notification(Box::new(data))).is_err() {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(false)
 }

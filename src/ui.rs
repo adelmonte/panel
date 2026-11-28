@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tiny_skia::{Mask, Pixmap, PixmapPaint, Transform};
 
-use crate::css::style::{Dom, Engine, Style, ST_ACTIVE, ST_DISABLED, ST_DROP, ST_HOVER, ST_SELECTED};
+use crate::css::style::{Dom, Engine, Style, ST_ACTIVE, ST_DISABLED, ST_DROP, ST_HOVER};
 use crate::css::value::{lerp_shadows, Rgba, Shadow, Timing};
 use crate::draw::{self, R};
 use crate::markup::{self, Span};
@@ -15,9 +15,7 @@ pub type NodeId = usize;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Align {
     Fill,
-    Start,
     Center,
-    End,
 }
 
 pub struct LabelData {
@@ -30,6 +28,19 @@ pub struct LabelData {
     /// Fade instead of ellipsis: (fade on the right side, fade width in px).
     pub fade: Option<(bool, f32)>,
     cache: Option<LabelCache>,
+    /// Unconstrained (key, height, full width) of an ellipsizing label, kept apart from the painted layout.
+    natural: Option<(u64, f32, f32)>,
+}
+
+impl LabelData {
+    fn ellipsizes(&self) -> bool {
+        self.overflow != Overflow::None || self.fade.is_some()
+    }
+
+    fn clear_cache(&mut self) {
+        self.cache = None;
+        self.natural = None;
+    }
 }
 
 struct LabelCache {
@@ -63,7 +74,7 @@ pub struct Node {
     pub visible: bool,
     pub expand: bool,
     pub pack_end: bool,
-    pub halign: Align,
+    pub valign: Align,
     pub size_request: (f32, f32),
     pub state: u32,
     pub scopes: Vec<u32>,
@@ -71,7 +82,6 @@ pub struct Node {
     pub style: Rc<Style>,
     pub alloc: R,
     pub owner: u32,
-    pub data: u64,
     pub tooltip: Option<String>,
     pub cursor_pointer: Option<bool>,
     anim_start: Option<(String, Instant)>,
@@ -121,6 +131,18 @@ fn hash_str(h: &mut u64, s: &[u8]) {
     for b in s {
         *h = (*h ^ *b as u64).wrapping_mul(0x100000001b3);
     }
+}
+
+fn label_key(l: &LabelData, style: &Style, scale: f32, max_w: Option<f32>) -> u64 {
+    let mut key: u64 = 0xcbf29ce484222325;
+    hash_str(&mut key, l.source.as_bytes());
+    hash_str(&mut key, &scale.to_bits().to_le_bytes());
+    hash_str(&mut key, &max_w.map(|m| (m * 4.0).round() as i64).unwrap_or(-1).to_le_bytes());
+    hash_str(
+        &mut key,
+        format!("{:?}{}{}{:?}{:?}{}", style.font_family, style.font_size, style.font_weight, style.font_italic, style.color, style.letter_spacing).as_bytes(),
+    );
+    key
 }
 
 impl Dom for Ui {
@@ -190,7 +212,7 @@ impl Ui {
         self.engine = engine;
         for n in self.nodes.iter_mut().flatten() {
             if let Kind::Label(l) = &mut n.kind {
-                l.cache = None;
+                l.clear_cache();
             }
         }
         self.invalidate();
@@ -207,7 +229,7 @@ impl Ui {
             visible: true,
             expand: false,
             pack_end: false,
-            halign: Align::Fill,
+            valign: Align::Fill,
             size_request: (-1.0, -1.0),
             state: 0,
             scopes: Vec::new(),
@@ -215,7 +237,6 @@ impl Ui {
             style: self.default_style.clone(),
             alloc: R::default(),
             owner: 0,
-            data: 0,
             tooltip: None,
             cursor_pointer: None,
             anim_start: None,
@@ -290,6 +311,7 @@ impl Ui {
                 max_width_chars: None,
                 fade: None,
                 cache: None,
+                natural: None,
             }),
         );
         self.set_text(id, text);
@@ -343,15 +365,19 @@ impl Ui {
             }
             l.source = text.to_string();
             l.spans = if l.use_markup { markup::parse_or_plain(text) } else { markup::plain(text) };
-            l.cache = None;
+            l.clear_cache();
         }
         self.relayout();
     }
 
     pub fn label_mut(&mut self, n: NodeId) -> Option<&mut LabelData> {
+        if !matches!(self.node(n).kind, Kind::Label(_)) {
+            return None;
+        }
+        self.relayout();
         match &mut self.node_mut(n).kind {
             Kind::Label(l) => {
-                l.cache = None;
+                l.clear_cache();
                 Some(l)
             }
             _ => None,
@@ -432,22 +458,29 @@ impl Ui {
     }
 
     pub fn set_scroll(&mut self, n: NodeId, value: f32) {
-        if let Kind::Scroll { offset, .. } = &mut self.node_mut(n).kind {
-            if (*offset - value).abs() > 0.01 {
-                *offset = value;
-                self.relayout();
-            }
+        if let Kind::Scroll { offset, .. } = &mut self.node_mut(n).kind
+            && (*offset - value).abs() > 0.01
+        {
+            *offset = value;
+            self.relayout();
         }
     }
 
-    /// (offset, viewport width, content width) for a scroll node.
+    fn content_box(&self, n: NodeId) -> R {
+        let node = self.node(n);
+        let (m, b, p) = (node.style.margin, node.style.border(), node.style.padding);
+        node.alloc.inset(m[0] + b[0] + p[0], m[1] + b[1] + p[1], m[2] + b[2] + p[2], m[3] + b[3] + p[3])
+    }
+
+    /// (offset, viewport width, content width) for a scroll node, measured in its content box.
     pub fn scroll_metrics(&self, n: NodeId) -> (f32, f32, f32) {
         let node = self.node(n);
         let offset = match node.kind {
             Kind::Scroll { offset, .. } => offset,
             _ => 0.0,
         };
-        let content: f32 = node
+        let vp = self.content_box(n);
+        let right = node
             .children
             .iter()
             .filter(|c| self.node(**c).visible)
@@ -455,14 +488,8 @@ impl Ui {
                 let a = self.node(*c).alloc;
                 a.x + a.w
             })
-            .fold(0.0, f32::max)
-            - node.alloc.x
-            + offset;
-        (offset, node.alloc.w, content.max(0.0))
-    }
-
-    pub fn is_hovered(&self, n: NodeId) -> bool {
-        self.node(n).hover
+            .fold(vp.x - offset, f32::max);
+        (offset, vp.w, (right - vp.x + offset).max(0.0))
     }
 
     /// Node allocation in surface coordinates.
@@ -494,25 +521,26 @@ impl Ui {
             return;
         }
         self.style_dirty = false;
+        let mut changed = false;
         let mut stack: Vec<(NodeId, Option<Rc<Style>>)> = vec![(self.root, None)];
         while let Some((n, parent)) = stack.pop() {
             let computed = self.engine.compute(self, n, parent.as_deref());
             let old = self.node(n).style.clone();
             let first = Rc::ptr_eq(&old, &self.default_style);
             if *old != computed {
+                changed = true;
                 if !first {
                     self.start_transitions(n, &old, &computed, now);
                 }
-                if computed.font_size != old.font_size
+                if (computed.font_size != old.font_size
                     || computed.font_family != old.font_family
                     || computed.font_weight != old.font_weight
                     || computed.color != old.color
                     || computed.font_italic != old.font_italic
-                    || computed.letter_spacing != old.letter_spacing
+                    || computed.letter_spacing != old.letter_spacing)
+                    && let Kind::Label(l) = &mut self.node_mut(n).kind
                 {
-                    if let Kind::Label(l) = &mut self.node_mut(n).kind {
-                        l.cache = None;
-                    }
+                    l.clear_cache();
                 }
                 let anim_name = computed.animation.first().map(|a| a.name.clone());
                 let node = self.node_mut(n);
@@ -522,19 +550,22 @@ impl Ui {
                     (None, _) => node.anim_start = None,
                 }
                 node.style = Rc::new(computed);
-            } else if self.node(n).anim_start.is_none() {
-                if let Some(a) = old.animation.first() {
-                    let name = a.name.clone();
-                    self.node_mut(n).anim_start = Some((name, now));
-                }
+            } else if self.node(n).anim_start.is_none()
+                && let Some(a) = old.animation.first()
+            {
+                let name = a.name.clone();
+                self.node_mut(n).anim_start = Some((name, now));
+                self.needs_redraw = true;
             }
             let st = self.node(n).style.clone();
             for c in self.node(n).children.clone() {
                 stack.push((c, Some(st.clone())));
             }
         }
-        self.layout_dirty = true;
-        self.needs_redraw = true;
+        if changed {
+            self.layout_dirty = true;
+            self.needs_redraw = true;
+        }
     }
 
     fn start_transitions(&mut self, n: NodeId, old: &Style, new: &Style, now: Instant) {
@@ -552,10 +583,10 @@ impl Ui {
             let current = self.current_value(n, prop, now).unwrap_or(from);
             let node = self.node_mut(n);
             node.transitions.retain(|t| t.prop != prop);
-            if let Some(tr) = tr {
-                if tr.duration > 0.0 {
-                    node.transitions.push(Trans { prop, from: current, start: now, dur: tr.duration, delay: tr.delay, timing: tr.timing });
-                }
+            if let Some(tr) = tr
+                && tr.duration > 0.0
+            {
+                node.transitions.push(Trans { prop, from: current, start: now, dur: tr.duration, delay: tr.delay, timing: tr.timing });
             }
         }
     }
@@ -585,6 +616,7 @@ impl Ui {
 
     // --------------------------------------------------------------- layout
 
+    /// Lays out and rasterizes a label for painting, constrained to `max_w` when it ellipsizes.
     fn label_layout(&mut self, n: NodeId, te: &mut TextEngine, max_w: Option<f32>) -> (f32, f32, f32) {
         let scale = self.scale;
         let style = self.node(n).style.clone();
@@ -592,21 +624,39 @@ impl Ui {
         let Kind::Label(l) = &mut node.kind else { return (0.0, 0.0, 0.0) };
         let overflow = if l.fade.is_some() { Overflow::Clip } else { l.overflow };
         let eff_max = if overflow == Overflow::None { None } else { max_w };
-        let mut key: u64 = 0xcbf29ce484222325;
-        hash_str(&mut key, l.source.as_bytes());
-        hash_str(&mut key, &scale.to_bits().to_le_bytes());
-        hash_str(&mut key, &eff_max.map(|m| (m * 4.0).round() as i64).unwrap_or(-1).to_le_bytes());
-        hash_str(&mut key, format!("{:?}{}{}{:?}{}", style.font_family, style.font_size, style.font_weight, style.color, style.letter_spacing).as_bytes());
-        if let Some(c) = &l.cache {
-            if c.key == key {
-                return (c.width, c.height, c.full_width);
-            }
+        let key = label_key(l, &style, scale, eff_max);
+        if let Some(c) = &l.cache
+            && c.key == key
+        {
+            return (c.width, c.height, c.full_width);
         }
         let layout = te.layout(&l.spans, &style, scale, eff_max, overflow);
         let pixmap = te.rasterize(&layout, PAD).map(Rc::new);
         let res = (layout.width, layout.height, layout.full_width);
         l.cache = Some(LabelCache { key, pixmap, width: res.0, height: res.1, full_width: res.2 });
         res
+    }
+
+    /// (height, full width) of a label for measuring. Ellipsizing labels are measured without
+    /// replacing the width-constrained layout that gets painted.
+    fn label_natural(&mut self, n: NodeId, te: &mut TextEngine) -> (f32, f32) {
+        let ellipsizes = matches!(&self.node(n).kind, Kind::Label(l) if l.ellipsizes());
+        if !ellipsizes {
+            let (_, h, full) = self.label_layout(n, te, None);
+            return (h, full);
+        }
+        let scale = self.scale;
+        let style = self.node(n).style.clone();
+        let Kind::Label(l) = &mut self.node_mut(n).kind else { return (0.0, 0.0) };
+        let key = label_key(l, &style, scale, None);
+        if let Some((k, h, full)) = l.natural
+            && k == key
+        {
+            return (h, full);
+        }
+        let layout = te.layout(&l.spans, &style, scale, None, Overflow::None);
+        l.natural = Some((key, layout.height, layout.full_width));
+        (layout.height, layout.full_width)
     }
 
     fn measure(&mut self, n: NodeId, vertical: bool, te: &mut TextEngine) -> (f32, f32) {
@@ -673,9 +723,8 @@ impl Ui {
             }
             Kind::Label(l) => {
                 let max_chars = l.max_width_chars;
-                let ellipsize = l.overflow != Overflow::None || l.fade.is_some();
-                let (w, h, full) = self.label_layout(n, te, None);
-                let _ = w;
+                let ellipsize = l.ellipsizes();
+                let (h, full) = self.label_natural(n, te);
                 if vertical {
                     (h, h)
                 } else if ellipsize {
@@ -684,8 +733,7 @@ impl Ui {
                         Some(c) if c >= 0 => full.min(c as f32 * cw),
                         _ => full,
                     };
-                    let min = te.char_width(&style).min(nat);
-                    (min, nat)
+                    (cw.min(nat), nat)
                 } else {
                     (full, full)
                 }
@@ -751,7 +799,7 @@ impl Ui {
             Kind::Box { vertical, spacing } => (*vertical, *spacing, None),
             Kind::Scroll { offset, .. } => (false, 0.0, Some(*offset)),
             Kind::Label(l) => {
-                if l.overflow != Overflow::None || l.fade.is_some() {
+                if l.ellipsizes() {
                     self.label_layout(n, te, Some(content.w));
                 }
                 return;
@@ -814,12 +862,12 @@ impl Ui {
                 start += size + spacing;
                 p
             };
-            let halign = self.node(*c).halign;
+            let valign = self.node(*c).valign;
             let cr = if vertical {
                 R::new(content.x, pos, content.w, size)
             } else {
                 let (_, nat_h) = self.measure(*c, true, te);
-                match halign {
+                match valign {
                     Align::Center => {
                         let h = nat_h.min(content.h);
                         R::new(pos, content.y + (content.h - h) / 2.0, size, h)
@@ -855,10 +903,6 @@ impl Ui {
         self.refresh_hover();
     }
 
-    pub fn pointer(&self) -> Option<(f32, f32)> {
-        self.pointer
-    }
-
     fn refresh_hover(&mut self) {
         let new: Vec<NodeId> = match self.pointer.and_then(|(x, y)| self.hit(x, y)) {
             Some(h) => self.ancestors(h),
@@ -879,25 +923,20 @@ impl Ui {
         }
     }
 
-    pub fn hovered_leaf(&self) -> Option<NodeId> {
-        self.hovered.first().copied()
-    }
-
     // ---------------------------------------------------------------- paint
 
     pub fn paint(&mut self, target: &mut Pixmap, te: &mut TextEngine, now: Instant) {
         self.layout(te, now);
         target.fill(tiny_skia::Color::TRANSPARENT);
-        self.paint_node(self.root, target, te, now, (0.0, 0.0), None);
+        self.paint_node(self.root, target, te, now, (0.0, 0.0));
         if let Some((pm, x, y, clip)) = &self.overlay {
             let s = self.scale;
             let c = clip.scale(s);
-            let mut mask = Mask::new(target.width(), target.height());
-            if let Some(mut mask) = mask.take() {
-                if let Some(rect) = tiny_skia::Rect::from_xywh(c.x, c.y, c.w.max(0.0), c.h.max(0.0)) {
-                    mask.fill_path(&tiny_skia::PathBuilder::from_rect(rect), tiny_skia::FillRule::Winding, false, tiny_skia::Transform::identity());
-                    target.draw_pixmap((x * s).round() as i32, (y * s).round() as i32, pm.as_ref().as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), Some(&mask));
-                }
+            if let Some(mut mask) = Mask::new(target.width(), target.height())
+                && let Some(rect) = tiny_skia::Rect::from_xywh(c.x, c.y, c.w.max(0.0), c.h.max(0.0))
+            {
+                mask.fill_path(&tiny_skia::PathBuilder::from_rect(rect), tiny_skia::FillRule::Winding, false, Transform::identity());
+                target.draw_pixmap((x * s).round() as i32, (y * s).round() as i32, pm.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
             }
         }
         self.needs_redraw = false;
@@ -910,27 +949,28 @@ impl Ui {
             _ => node.style.opacity,
         };
         o *= node.opacity_override;
-        if let (Some((name, start)), Some(a)) = (&node.anim_start, node.style.animation.first()) {
-            if a.name == *name && a.duration > 0.0 {
-                let el = now.saturating_duration_since(*start).as_secs_f32() - a.delay;
-                if el >= 0.0 {
-                    let iters = el / a.duration;
-                    if iters < a.iterations || a.fill_forwards {
-                        let prog = if iters >= a.iterations { 1.0 } else { iters.fract() };
-                        if let Some(k) = self.engine.keyframe_opacity(name, a.timing.eval(prog)) {
-                            o *= k;
-                        }
+        if let (Some((name, start)), Some(a)) = (&node.anim_start, node.style.animation.first())
+            && a.name == *name
+            && a.duration > 0.0
+        {
+            let el = now.saturating_duration_since(*start).as_secs_f32() - a.delay;
+            if el >= 0.0 {
+                let iters = el / a.duration;
+                if iters < a.iterations || a.fill_forwards {
+                    let prog = if iters >= a.iterations { 1.0 } else { iters.fract() };
+                    if let Some(k) = self.engine.keyframe_opacity(name, a.timing.eval(prog)) {
+                        o *= k;
                     }
-                } else if let Some(k) = self.engine.keyframe_opacity(name, 0.0) {
-                    o *= k;
                 }
+            } else if let Some(k) = self.engine.keyframe_opacity(name, 0.0) {
+                o *= k;
             }
         }
         o
     }
 
     /// Paints node `n` into `target`, whose origin corresponds to logical point `off`.
-    fn paint_node(&mut self, n: NodeId, target: &mut Pixmap, te: &mut TextEngine, now: Instant, off: (f32, f32), clip: Option<&Mask>) {
+    fn paint_node(&mut self, n: NodeId, target: &mut Pixmap, te: &mut TextEngine, now: Instant, off: (f32, f32)) {
         let node = self.node(n);
         if !node.visible || node.alloc.w <= 0.0 || node.alloc.h <= 0.0 {
             return;
@@ -941,9 +981,9 @@ impl Ui {
         }
         let s = self.scale;
         if opacity < 0.999 {
-            // Render into a layer covering the node plus some room for shadows.
+            // Render into a layer covering the node plus room for its shadows.
             let a = self.node(n).alloc;
-            let pad = 16.0;
+            let pad = shadow_extents(&self.node(n).style).iter().fold(16.0f32, |m, v| m.max(*v + 2.0));
             let lr = R::new(a.x - pad, a.y - pad, a.w + pad * 2.0, a.h + pad * 2.0);
             let lw = (lr.w * s).ceil() as u32 + 1;
             let lh = (lr.h * s).ceil() as u32 + 1;
@@ -951,16 +991,16 @@ impl Ui {
                 let lx = ((lr.x - off.0) * s).floor();
                 let ly = ((lr.y - off.1) * s).floor();
                 let loff = (off.0 + lx / s, off.1 + ly / s);
-                self.paint_contents(n, &mut layer, te, now, loff, None);
+                self.paint_contents(n, &mut layer, te, now, loff);
                 let paint = PixmapPaint { opacity, ..Default::default() };
-                target.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &paint, Transform::identity(), clip);
+                target.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &paint, Transform::identity(), None);
             }
             return;
         }
-        self.paint_contents(n, target, te, now, off, clip);
+        self.paint_contents(n, target, te, now, off);
     }
 
-    fn paint_contents(&mut self, n: NodeId, target: &mut Pixmap, te: &mut TextEngine, now: Instant, off: (f32, f32), clip: Option<&Mask>) {
+    fn paint_contents(&mut self, n: NodeId, target: &mut Pixmap, te: &mut TextEngine, now: Instant, off: (f32, f32)) {
         let s = self.scale;
         let style = self.node(n).style.clone();
         let a = self.node(n).alloc;
@@ -993,22 +1033,20 @@ impl Ui {
         };
         match &self.node(n).kind {
             Kind::Label(l) => {
-                if let Some(cache) = &l.cache {
-                    if let Some(pm) = cache.pixmap.clone() {
-                        let xalign = l.xalign;
-                        let fade = l.fade;
-                        let full_w = cache.full_width;
-                        let (tw, th) = (cache.width, cache.height);
-                        let x = content.x + ((content.w - tw) * xalign).max(0.0);
-                        let y = content.y + ((content.h - th) / 2.0).floor().max(-th);
-                        let overflowing = full_w > content.w + 0.5;
-                        let pm = if let (Some(c), true) = (text_color_override, true) {
-                            Rc::new(recolor(&pm, c))
-                        } else {
-                            pm
-                        };
-                        if fade.is_some() && overflowing {
-                            let (right, fw) = fade.unwrap();
+                if let Some(cache) = &l.cache
+                    && let Some(pm) = cache.pixmap.clone()
+                {
+                    let full_w = cache.full_width;
+                    let (tw, th) = (cache.width, cache.height);
+                    let x = content.x + ((content.w - tw) * l.xalign).max(0.0);
+                    let y = content.y + ((content.h - th) / 2.0).floor().max(-th);
+                    let overflowing = full_w > content.w + 0.5;
+                    let pm = match text_color_override {
+                        Some(c) => Rc::new(recolor(&pm, c)),
+                        None => pm,
+                    };
+                    match l.fade {
+                        Some((right, fw)) if overflowing => {
                             // Clip to the label box and fade the overflowing edge.
                             let mut layer = (*pm).clone();
                             let lw = layer.width() as i32;
@@ -1018,17 +1056,16 @@ impl Ui {
                             if right {
                                 draw::fade_region(&mut layer, PAD as i32 + visible_w - fwd, PAD as i32 + visible_w, 0, lh, true);
                                 clear_region(&mut layer, PAD as i32 + visible_w, lw);
-                                draw::draw_text(target, &layer, PAD, (x * s).round(), (y * s).round(), &style.text_shadow, s, clip, 1.0);
+                                draw::draw_text(target, &layer, PAD, (x * s).round(), (y * s).round(), &style.text_shadow, s);
                             } else {
                                 let shift = full_w - content.w;
                                 let start = PAD as i32 + (shift * s).round() as i32;
                                 draw::fade_region(&mut layer, start, start + fwd, 0, lh, false);
                                 clear_region(&mut layer, 0, start);
-                                draw::draw_text(target, &layer, PAD, ((content.x - shift) * s).round(), (y * s).round(), &style.text_shadow, s, clip, 1.0);
+                                draw::draw_text(target, &layer, PAD, ((content.x - shift) * s).round(), (y * s).round(), &style.text_shadow, s);
                             }
-                        } else {
-                            draw::draw_text(target, &pm, PAD, (x * s).round(), (y * s).round(), &style.text_shadow, s, clip, 1.0);
                         }
+                        _ => draw::draw_text(target, &pm, PAD, (x * s).round(), (y * s).round(), &style.text_shadow, s),
                     }
                 }
             }
@@ -1038,30 +1075,31 @@ impl Ui {
                     let dim = style.icon_dim;
                     let x = content.x + ((content.w - size) / 2.0).max(0.0);
                     let y = content.y + ((content.h - size) / 2.0).max(0.0);
-                    draw::draw_image(target, &pm, R::new((x * s).round(), (y * s).round(), (size * s).round(), (size * s).round()), 1.0, dim);
+                    draw::draw_image(target, &pm, R::new((x * s).round(), (y * s).round(), (size * s).round(), (size * s).round()), dim);
                 }
             }
             Kind::Scroll { .. } => {
                 let vp = content;
                 let vw = (vp.w * s).ceil() as u32;
                 let vh = (vp.h * s).ceil() as u32;
-                if vw > 0 && vh > 0 {
-                    if let Some(mut layer) = Pixmap::new(vw, vh) {
-                        let lx = (vp.x * s).round();
-                        let ly = (vp.y * s).round();
-                        let loff = (off.0 + lx / s, off.1 + ly / s);
-                        for c in self.node(n).children.clone() {
-                            self.paint_node(c, &mut layer, te, now, loff, None);
-                        }
-                        target.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), clip);
+                if vw > 0
+                    && vh > 0
+                    && let Some(mut layer) = Pixmap::new(vw, vh)
+                {
+                    let lx = (vp.x * s).round();
+                    let ly = (vp.y * s).round();
+                    let loff = (off.0 + lx / s, off.1 + ly / s);
+                    for c in self.node(n).children.clone() {
+                        self.paint_node(c, &mut layer, te, now, loff);
                     }
+                    target.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                 }
                 return;
             }
             Kind::Box { .. } => {}
         }
         for c in self.node(n).children.clone() {
-            self.paint_node(c, target, te, now, off, clip);
+            self.paint_node(c, target, te, now, off);
         }
     }
 
@@ -1120,10 +1158,6 @@ impl Ui {
         self.set_state(n, ST_DROP, on)
     }
 
-    pub fn set_selected(&mut self, n: NodeId, on: bool) {
-        self.set_state(n, ST_SELECTED, on)
-    }
-
     /// Renders node `n` (and its subtree) into its own pixmap, used for drag ghosts.
     pub fn snapshot(&mut self, n: NodeId, te: &mut TextEngine, now: Instant) -> Option<Pixmap> {
         let a = self.node(n).alloc;
@@ -1131,13 +1165,26 @@ impl Ui {
         let mut pm = Pixmap::new((a.w * s).ceil().max(1.0) as u32, (a.h * s).ceil().max(1.0) as u32)?;
         let saved = self.node(n).opacity_override;
         self.node_mut(n).opacity_override = 1.0;
-        self.paint_contents(n, &mut pm, te, now, (a.x, a.y), None);
+        self.paint_contents(n, &mut pm, te, now, (a.x, a.y));
         self.node_mut(n).opacity_override = saved;
         Some(pm)
     }
 }
 
 pub const PAD: u32 = 12;
+
+/// How far a style's outer box shadows reach past its border box: top, right, bottom, left.
+pub fn shadow_extents(style: &Style) -> [f32; 4] {
+    let mut e = [0.0f32; 4];
+    for s in style.box_shadow.iter().filter(|s| !s.inset) {
+        let r = s.blur + s.spread;
+        e[0] = e[0].max(r - s.y);
+        e[1] = e[1].max(r + s.x);
+        e[2] = e[2].max(r + s.y);
+        e[3] = e[3].max(r - s.x);
+    }
+    e.map(|v| v.max(0.0).ceil())
+}
 
 fn progress(t: &Trans, now: Instant) -> f32 {
     let el = now.saturating_duration_since(t.start).as_secs_f32() - t.delay;
@@ -1177,8 +1224,4 @@ fn recolor(pm: &Pixmap, c: Rgba) -> Pixmap {
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t - 1.0;
     t * t * t + 1.0
-}
-
-pub fn selected_flag() -> u32 {
-    ST_SELECTED
 }

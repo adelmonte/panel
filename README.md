@@ -20,8 +20,12 @@ Contents: [Running](#running) · [Configuration](#configuration) · [Modules](#m
 ```sh
 cargo build --release
 install -m755 target/release/panel ~/.local/bin/
-mkdir -p ~/.config/panel && cp examples/config.jsonc examples/style.css ~/.config/panel/
+panel --init    # writes the default config.jsonc and style.css to ~/.config/panel
 ```
+
+Without a config, panel runs a built-in default ([`examples/default.jsonc`](examples/default.jsonc)
+with [`examples/style.css`](examples/style.css)). `--init` only copies that default out for you to
+edit, and it never overwrites existing files.
 
 Start it from the compositor, e.g. in niri's `config.kdl`:
 
@@ -39,6 +43,7 @@ layer-rule {
 
 ```
 panel [-c CONFIG] [-s STYLE] [-l LEVEL] [--process-name NAME]
+panel --init | --check
 panel --preview out.png [--preview-width 1920] [--preview-scale 2]
 ```
 
@@ -47,6 +52,8 @@ panel --preview out.png [--preview-width 1920] [--preview-scale 2]
 | `-c`, `--config` | Config file. Default: `~/.config/panel/config.jsonc` (or `config.json`, `config`). |
 | `-s`, `--style` | Stylesheet. Default: `style.css` next to the config. |
 | `-l`, `--log-level` | `trace`, `debug`, `info`, `warning`, `error`, `off`. Default `warning`; `RUST_LOG` also works. Logs go to stderr. |
+| `--init` | Write the default config and style to `~/.config/panel` and exit. Existing files are left alone. |
+| `--check` | Print problems in the config and style and exit, with status 1 if there are any. |
 | `--process-name` | Name shown by `ps`/`pgrep`. Default `panel`. |
 | `--preview` | Render the bar offscreen to a PNG and exit, without connecting to the compositor. niri, audio and Bluetooth state are sample data; other modules (battery, weather, clock, custom…) use live data. Also writes `<name>-tooltip.png`, `<name>-menu.png` and `<name>.tooltips.txt` (the text of every tooltip). Useful for checking a style change. |
 
@@ -68,9 +75,16 @@ allowed. The config is either one bar object or an array of them (one bar per en
 output). [`examples/config.jsonc`](examples/config.jsonc) and
 [`examples/style.css`](examples/style.css) are a complete working setup.
 
+panel checks the config every time it loads it. It reports problems such as JSON syntax errors,
+unknown modules, misspelled settings (with a suggestion), invalid taskbar values, waybar settings
+panel doesn't support, and stylesheets or `@import`s that can't be read. The problems appear in a
+desktop notification, which panel updates on every save and closes once the config is clean.
+If the file can't be parsed, the bar keeps running: it uses the previous config, or the built-in
+default at startup. `panel --check` prints the same list.
+
 | Key | Default | |
 |---|---|---|
-| `position` | `top` | `top`, `bottom`, `left`, `right` |
+| `position` | `top` | `top` or `bottom` |
 | `layer` | `bottom` | `background`, `bottom`, `top`, `overlay` |
 | `height` | natural | Minimum height in logical pixels |
 | `spacing` | `0` | Gap between modules |
@@ -134,12 +148,13 @@ It updates on kernel power-supply and backlight events and on a timer.
 |---|---|---|
 | `format` | `<span weight='{weight}' foreground='{color}'>{capacity}% {icon}</span>` | Placeholders: `{capacity}`, `{icon}`, `{color}` (gradient hex), `{weight}` (`bold` on AC, `normal` otherwise), `{status}` |
 | `format-icons` | | `{"charging": …, "plugged": …, "discharging": …}` |
-| `bat`, `adapter` | auto | `power_supply` device names. The adapter defaults to whichever of `ADP1`, `AC`, `ACAD` exists. |
+| `bat`, `adapter` | auto | `power_supply` device names. By default the first battery is used, and AC counts as plugged in while any mains (or system USB) supply is online. |
 | `interval` | `30` | Timer refresh in seconds |
 | `signal` | none | `SIGRTMIN+N` forces a refresh |
 
-Left click refreshes, unless `on-click` is set. Classes: the status in lower case
-(`charging`, `discharging`, `full`, `not charging`), `plugged` on AC, and any `states` match.
+Left click refreshes, unless `on-click` is set. Classes: the status in lower case with
+hyphens (`charging`, `discharging`, `full`, `not-charging`), `plugged` on AC, and any
+`states` match.
 
 ### `weather`
 
@@ -149,7 +164,7 @@ for the next 15 hours, and a grid of daily highs and lows.
 
 | Key | Default | |
 |---|---|---|
-| `location` | required | OpenWeatherMap query, e.g. `London,GB` |
+| `location` | required | OpenWeatherMap query, e.g. `London,GB`. Requests use plain HTTP, so the key is sent unencrypted. |
 | `location-name` | `location` | Shown in the tooltip |
 | `api-key` or `api-key-file` | required | The key, or a file containing it (keep that file `chmod 600`) |
 | `units` | `metric` | `metric`, `imperial` or `standard` |
@@ -244,8 +259,8 @@ A taskbar for niri windows. Features:
 | `max_taskbar_width` | `1200` | |
 | `max_taskbar_width_per_output` | | `{"<output name>": width}` |
 | `dimensions_per_output` | | `{"<output name>": {"min_button_width", "max_button_width", "max_taskbar_width", "fill_available_width"}}` |
-| `fill_available_width` | `false` | Grow buttons to fill the space |
-| `proportional_button_width` | `false` | Size buttons by their titles |
+| `fill_available_width` | `false` | Let the taskbar shrink to fit its buttons instead of always taking `max_taskbar_width` |
+| `proportional_button_width` | `false` | Size each button by its window's width relative to the output, between the min and max button widths |
 | `button_alignment` | `left` | `left`, `center`, `right` |
 | `title_fade` | `none` | `left` or `right` fades that edge; `none` uses an ellipsis |
 | `title_fade_width` | `22` | |
@@ -261,7 +276,7 @@ A taskbar for niri windows. Features:
 | `drag_hover_focus`, `drag_hover_focus_delay` | `true`, `500` | |
 | `audio_indicator` | | `{"enabled", "playing_icon", "muted_icon", "clickable"}`. Clicking toggles mute for that window's audio. |
 | `notifications` | | `{"enabled", "use_desktop_entry", "use_fuzzy_matching", "map_app_ids"}`: marks a window urgent when its app sends a notification |
-| `ignore_rules` | | A list of rules; each matches on `app_id`, `title`, `title_regex`, `title_contains` or `workspace` |
+| `ignore_rules` | | A list of rules; each matches on `app_id`, `title`, `title_regex`, `title_contains` or `workspace` (niri's workspace id, not its index) |
 | `toggle_title_rules` | | Windows whose title starts hidden |
 | `apps` | | `{"<app_id>": [{"match": "<regex>", "class": "…"}]}`: adds the class when the title matches |
 
@@ -275,7 +290,7 @@ Actions are niri's actions in kebab case, plus a few of the taskbar's own. Commo
 | Moving | `move-window-to-workspace-up`, `move-window-to-workspace-down`, `move-window-to-monitor-left`, `move-window-to-monitor-right` |
 | Taskbar | `toggle-title`, `none` |
 
-Button classes: `focused`, `urgent`, `selected` (multi-select) and `dragging`, plus any
+Button classes: `focused`, `urgent`, `selected` (multi-select) and `drag-over`, plus any
 classes from `apps`.
 
 ### `bluetooth`
@@ -298,7 +313,7 @@ Classes: the status (`on`, `off`, `connected`, `disabled`, `no-controller`).
 
 The same options as waybar's module.
 
-* **Options:** `interface`, `interval`.
+* **Options:** `interface` (may contain `*`, e.g. `wlp*`), `interval`.
 * **Formats:** `format-wifi`, `format-ethernet`, `format-linked`, `format-disconnected`,
   `format-disabled`, each with a matching `tooltip-format-*` key.
 * **Connection placeholders:** `{ifname}`, `{ipaddr}`, `{gwaddr}`, `{netmask}`, `{cidr}`,
@@ -317,7 +332,7 @@ Shows the default sink, or the default source when `"node-type": "Audio/Source"`
 | Key | Default | |
 |---|---|---|
 | `format`, `format-muted`, `format-bluetooth` | | Placeholders: `{volume}`, `{icon}`, `{node_name}` |
-| `format-icons` | | A list picked by volume, or an object keyed by port with `default` |
+| `format-icons` | | A list picked by volume, or an object keyed, as in waybar, by node name (optionally `<name>-muted`) or port (`headphone`, `speaker`, `hdmi`, `headset`, `hands-free`, `portable`, `car`, `hifi`, `phone`, optionally `-muted`), with `default` |
 | `scroll-step` | `1` | Scrolling changes the volume, unless `on-scroll-*` is set |
 | `max-volume` | `100` | |
 

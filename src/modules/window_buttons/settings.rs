@@ -58,6 +58,8 @@ pub struct Settings {
     multi_select_modifier: ModifierKey,
     #[serde(default = "default_multi_select_menu")]
     multi_select_menu: Vec<MultiSelectMenuItem>,
+    /// Accepted for compatibility with older configs; not used.
+    #[allow(dead_code)]
     #[serde(default)]
     drag_style: DragStyle,
     #[serde(default = "default_true")]
@@ -375,6 +377,21 @@ where
     pattern.map(|p| Regex::new(&p).map_err(serde::de::Error::custom)).transpose()
 }
 
+/// Every criterion the rule sets must match.
+fn window_matches(
+    rule_app_id: &Option<String>,
+    rule_title: &Option<String>,
+    rule_contains: &Option<String>,
+    rule_regex: &Option<Regex>,
+    app_id: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    rule_app_id.as_deref().is_none_or(|id| app_id == Some(id))
+        && rule_title.as_deref().is_none_or(|t| title == Some(t))
+        && rule_contains.as_deref().is_none_or(|c| title.is_some_and(|t| t.contains(c)))
+        && rule_regex.as_ref().is_none_or(|re| title.is_some_and(|t| re.is_match(t)))
+}
+
 fn default_true() -> bool { true }
 fn default_min_width() -> i32 { 150 }
 fn default_max_width() -> i32 { 235 }
@@ -467,8 +484,7 @@ impl Settings {
                 rules
                     .iter()
                     .filter(move |rule| {
-                        rule.pattern.is_match(title)
-                            && rule.workspace.as_ref().map_or(true, |w| w.matches(ws_idx, ws_name.as_deref()))
+                        rule.pattern.is_match(title) && rule.workspace.as_ref().is_none_or(|w| w.matches(ws_idx, ws_name.as_deref()))
                     })
                     .filter_map(|rule| rule.class.as_deref())
             ),
@@ -477,55 +493,27 @@ impl Settings {
     }
 
     pub fn get_click_actions(&self, app_id: Option<&str>, title: Option<&str>, ws_idx: Option<u8>, ws_name: Option<&str>) -> ClickActions {
-        if let (Some(id), Some(t)) = (app_id, title) {
-            if let Some(rules) = self.apps.get(id) {
-                for rule in rules {
-                    let workspace_match = rule.workspace.as_ref().map_or(true, |w| w.matches(ws_idx, ws_name));
-                    if rule.pattern.is_match(t) && workspace_match {
-                        if let Some(ref actions) = rule.click_actions {
-                            return actions.clone();
-                        }
-                    }
-                }
-            }
-        }
-        self.click_actions.clone()
+        let (Some(id), Some(t)) = (app_id, title) else { return self.click_actions.clone() };
+        self.apps
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|rule| rule.pattern.is_match(t) && rule.workspace.as_ref().is_none_or(|w| w.matches(ws_idx, ws_name)))
+            .find_map(|rule| rule.click_actions.clone())
+            .unwrap_or_else(|| self.click_actions.clone())
     }
 
     pub fn should_ignore(&self, app_id: Option<&str>, title: Option<&str>, workspace_id: Option<u64>) -> bool {
-        for rule in &self.ignore_rules {
-            let app_match = rule.app_id.as_ref().map_or(true, |id| app_id == Some(id.as_str()));
-            let title_match = rule.title.as_ref().map_or(true, |t| title == Some(t.as_str()));
-            let title_contains_match = rule.title_contains.as_ref().map_or(true, |contains| {
-                title.map_or(false, |t| t.contains(contains))
-            });
-            let title_regex_match = rule.title_regex.as_ref().map_or(true, |regex| {
-                title.map_or(false, |t| regex.is_match(t))
-            });
-            let workspace_match = rule.workspace.map_or(true, |ws| workspace_id == Some(ws));
-
-            if app_match && title_match && title_contains_match && title_regex_match && workspace_match {
-                return true;
-            }
-        }
-        false
+        self.ignore_rules.iter().any(|rule| {
+            window_matches(&rule.app_id, &rule.title, &rule.title_contains, &rule.title_regex, app_id, title)
+                && rule.workspace.is_none_or(|ws| workspace_id == Some(ws))
+        })
     }
 
     pub fn should_toggle_title(&self, app_id: Option<&str>, title: Option<&str>) -> bool {
-        for rule in &self.toggle_title_rules {
-            let app_match = rule.app_id.as_ref().map_or(true, |id| app_id == Some(id.as_str()));
-            let title_match = rule.title.as_ref().map_or(true, |t| title == Some(t.as_str()));
-            let title_contains_match = rule.title_contains.as_ref().map_or(true, |contains| {
-                title.map_or(false, |t| t.contains(contains))
-            });
-            let title_regex_match = rule.title_regex.as_ref().map_or(true, |regex| {
-                title.map_or(false, |t| regex.is_match(t))
-            });
-            if app_match && title_match && title_contains_match && title_regex_match {
-                return true;
-            }
-        }
-        false
+        self.toggle_title_rules
+            .iter()
+            .any(|rule| window_matches(&rule.app_id, &rule.title, &rule.title_contains, &rule.title_regex, app_id, title))
     }
 
     pub fn notifications_enabled(&self) -> bool {
@@ -621,10 +609,6 @@ impl Settings {
 
     pub fn multi_select_menu(&self) -> &[MultiSelectMenuItem] {
         &self.multi_select_menu
-    }
-
-    pub fn drag_style(&self) -> DragStyle {
-        self.drag_style
     }
 
     pub fn drag_hover_focus(&self) -> bool {

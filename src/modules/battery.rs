@@ -55,17 +55,18 @@ fn find_battery(name: Option<&str>) -> Option<PathBuf> {
     v.into_iter().next()
 }
 
+/// Whether `adapter`, or by default any mains or system USB supply, is online.
 fn ac_online(adapter: Option<&str>) -> bool {
-    let names: Vec<String> = match adapter {
-        Some(a) => vec![a.to_string()],
-        None => vec!["ADP1".into(), "AC".into(), "ACAD".into()],
-    };
-    for n in names {
-        if let Some(v) = read_i64(&Path::new(PS).join(n).join("online")) {
-            return v == 1;
-        }
+    let online = |p: &Path| read_i64(&p.join("online")) == Some(1);
+    if let Some(a) = adapter {
+        return online(&Path::new(PS).join(a));
     }
-    false
+    let Ok(dir) = fs::read_dir(PS) else { return false };
+    dir.flatten().map(|e| e.path()).any(|p| {
+        let ty = read(&p.join("type")).unwrap_or_default();
+        let system = read(&p.join("scope")).as_deref() != Some("Device");
+        (ty == "Mains" || (ty.starts_with("USB") && system)) && online(&p)
+    })
 }
 
 /// Matches `acpi -t`: the first ACPI thermal zone, in °C with one decimal.
@@ -158,48 +159,67 @@ fn duration(minutes: i64) -> String {
     if h > 0 { format!("{h}h {m}m") } else { format!("{m}m") }
 }
 
-fn snapshot(bat: Option<&str>, adapter: Option<&str>, icons: &Icons) -> Snapshot {
-    let Some(p) = find_battery(bat).filter(|p| p.exists()) else { return Snapshot::default() };
-    let s = |k: &str| read(&p.join(k)).unwrap_or_default();
-    let n = |k: &str| read_i64(&p.join(k));
-    let (full_raw, design_raw, now_raw, unit) = match (n("charge_full"), n("charge_full_design"), n("charge_now")) {
-        (Some(f), Some(d), Some(c)) => (f, d, c, "mAh"),
-        _ => (n("energy_full").unwrap_or(0), n("energy_full_design").unwrap_or(0), n("energy_now").unwrap_or(0), "mWh"),
-    };
-    let voltage_raw = n("voltage_now").unwrap_or(0);
-    let current_raw = n("current_now").or_else(|| n("power_now").map(|p| if voltage_raw > 0 { p * 1_000_000 / voltage_raw } else { 0 })).unwrap_or(0);
-    let (full, design, charge, current) = (full_raw / 1000, design_raw / 1000, now_raw / 1000, current_raw / 1000);
-    let status = s("status");
-    let capacity = n("capacity").unwrap_or(0);
-    let ac = ac_online(adapter);
+/// Charge or energy readings, scaled to mAh/mA or mWh/mW.
+struct Readings {
+    unit: &'static str,
+    full: i64,
+    design: i64,
+    now: i64,
+    rate: i64,
+    /// Power draw in µW.
+    power_uw: i64,
+    capacity: i64,
+}
 
-    let status_text = if ac {
-        if status == "Charging" {
-            format!("Charging {}", icons.charging)
-        } else if capacity >= 95 {
-            format!("Plugged In (Conservation) {}", icons.plugged)
-        } else {
-            format!("Plugged In {}", icons.plugged)
+fn readings(p: &Path) -> Readings {
+    let n = |k: &str| read_i64(&p.join(k));
+    let voltage = n("voltage_now").unwrap_or(0);
+    // Some drivers report a negative current or power while discharging.
+    let current = n("current_now").map(i64::abs);
+    let power = n("power_now").map(i64::abs);
+    let (unit, full, design, now, rate, power_uw) = match (n("charge_full"), n("charge_now")) {
+        (Some(f), Some(c)) => {
+            let current = current.or_else(|| power.filter(|_| voltage > 0).map(|w| w * 1_000_000 / voltage)).unwrap_or(0);
+            ("mAh", f, n("charge_full_design").unwrap_or(0), c, current, current * voltage / 1_000_000)
         }
-    } else {
-        "On Battery".to_string()
+        _ => {
+            let power = power.or_else(|| current.map(|a| a * voltage / 1_000_000)).unwrap_or(0);
+            ("mWh", n("energy_full").unwrap_or(0), n("energy_full_design").unwrap_or(0), n("energy_now").unwrap_or(0), power, power)
+        }
     };
-    let time = match status.as_str() {
-        "Charging" if current > 100 => Some(("Time to Full", duration((full - charge) * 60 / current))),
-        "Discharging" if current > 100 => Some(("Time Remaining", duration(charge * 60 / current))),
+    let capacity = n("capacity").unwrap_or_else(|| if full > 0 { (now * 100 / full).clamp(0, 100) } else { 0 });
+    Readings { unit, full: full / 1000, design: design / 1000, now: now / 1000, rate: rate / 1000, power_uw, capacity }
+}
+
+fn status_text(status: &str, ac: bool, capacity: i64, icons: &Icons) -> String {
+    if !ac {
+        "On Battery".to_string()
+    } else if status == "Charging" {
+        format!("Charging {}", icons.charging)
+    } else if capacity >= 95 {
+        format!("Plugged In (Conservation) {}", icons.plugged)
+    } else {
+        format!("Plugged In {}", icons.plugged)
+    }
+}
+
+fn tooltip(p: &Path, r: &Readings, status: &str, status_text: &str) -> String {
+    let s = |k: &str| escape(&read(&p.join(k)).unwrap_or_default());
+    let time = match status {
+        "Charging" if r.rate > 100 => Some(("Time to Full", duration((r.full - r.now).max(0) * 60 / r.rate))),
+        "Discharging" if r.rate > 100 => Some(("Time Remaining", duration(r.now * 60 / r.rate))),
         _ => None,
     };
-    let e = |v: &str| escape(v);
-    let mut t = format!("┌ {} {}\n", e(&s("manufacturer")), e(&s("model_name")));
-    t += &format!("├─ Serial: {}\n", e(&s("serial_number")));
-    t += &format!("├─ Technology: {}\n", e(&s("technology")));
-    t += &format!("├─ Cycles: {}\n", e(&s("cycle_count")));
+    let mut t = format!("┌ {} {}\n", s("manufacturer"), s("model_name"));
+    t += &format!("├─ Serial: {}\n", s("serial_number"));
+    t += &format!("├─ Technology: {}\n", s("technology"));
+    t += &format!("├─ Cycles: {}\n", s("cycle_count"));
     if let Some(temp) = acpi_temperature() {
         t += &format!("├─ Temperature: {temp}°C\n");
     }
     t += &format!("├─ Status: {status_text}\n");
-    if current_raw > 0 && voltage_raw > 0 {
-        let tenths = voltage_raw * current_raw / 100_000_000_000;
+    if r.power_uw > 0 {
+        let tenths = r.power_uw / 100_000;
         t += &format!("├─ Power Draw: {}.{}W\n", tenths / 10, tenths % 10);
     }
     if let Some((label, d)) = time {
@@ -211,9 +231,18 @@ fn snapshot(bat: Option<&str>, adapter: Option<&str>, icons: &Icons) -> Snapshot
     if let Some(hz) = refresh_rate() {
         t += &format!("├─ Refresh Rate: {hz}Hz\n");
     }
-    let health = if design > 0 { full * 100 / design } else { 0 };
-    t += &format!("└─ Health: {health}% ({full} / {design} {unit})");
-    Snapshot { present: true, capacity, status, ac_online: ac, tooltip: t }
+    let health = if r.design > 0 { r.full * 100 / r.design } else { 0 };
+    t += &format!("└─ Health: {health}% ({} / {} {})", r.full, r.design, r.unit);
+    t
+}
+
+fn snapshot(bat: Option<&str>, adapter: Option<&str>, icons: &Icons) -> Snapshot {
+    let Some(p) = find_battery(bat).filter(|p| p.exists()) else { return Snapshot::default() };
+    let r = readings(&p);
+    let status = read(&p.join("status")).unwrap_or_default();
+    let ac = ac_online(adapter);
+    let tooltip = tooltip(&p, &r, &status, &status_text(&status, ac, r.capacity, icons));
+    Snapshot { present: true, capacity: r.capacity, status, ac_online: ac, tooltip }
 }
 
 /// red (0%) → yellow (50%) → white (100%).
@@ -232,7 +261,6 @@ struct Icons {
     discharging: String,
 }
 
-/// Blocks until a power_supply or backlight uevent arrives or `timeout` passes.
 fn uevent_socket() -> Option<i32> {
     unsafe {
         let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_KOBJECT_UEVENT);
@@ -250,6 +278,8 @@ fn uevent_socket() -> Option<i32> {
     }
 }
 
+/// Blocks until a power_supply or backlight uevent arrives or `timeout` passes.
+/// Returns false once the module is gone.
 fn wait_uevent(fd: Option<i32>, timeout: Duration, wake: &mpsc::Receiver<()>) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0u8; 8192];
@@ -359,7 +389,7 @@ impl Battery {
         self.base.set_markup(ui, &text);
         self.base.set_tooltip(ui, Some(s.tooltip.clone()));
         let state = self.base.get_state(ui, s.capacity.clamp(0, 100) as u8, true);
-        let mut classes = vec![s.status.to_lowercase()];
+        let mut classes = vec![s.status.to_lowercase().replace(' ', "-")];
         if s.ac_online {
             classes.push("plugged".into());
         }
@@ -389,19 +419,16 @@ impl Module for Battery {
     }
 
     fn broadcast(&mut self, _ui: &mut Ui, msg: &Msg, _cx: &mut Cx) {
-        if let Msg::Signal(sig) = msg {
-            if self.base.cfg.get("signal").and_then(Value::as_i64).is_some_and(|n| *sig == libc::SIGRTMIN() + n as i32) {
-                self.refresh();
-            }
+        if let Msg::Signal(sig) = msg
+            && self.base.matches_signal(*sig)
+        {
+            self.refresh();
         }
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        let configured = matches!(ev, PEv::Press { button, .. } if self.base.cfg.get(match button.number() { 1 => "on-click", 3 => "on-click-right", _ => "" }).is_some());
-        if let PEv::Press { button, .. } = ev {
-            if button.number() == 1 && !configured {
-                self.refresh();
-            }
+        if self.base.unbound_press(ev, 1) {
+            self.refresh();
         }
         self.base.handle_pointer(ui, ev, cx);
     }

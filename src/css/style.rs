@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::parse::{trim_ws, Comb, Compound, Decl, Keyframes, Pseudo, Sheet, Tok};
+use super::parse::{split_commas, trim_ws, Comb, Compound, Decl, Keyframes, Pseudo, Sheet, Tok};
 use super::value::*;
 
 pub const ST_HOVER: u32 = 1;
@@ -104,16 +104,12 @@ impl Style {
     /// Border widths that actually render (style none means zero width).
     pub fn border(&self) -> [f32; 4] {
         let mut b = self.border_width;
-        for i in 0..4 {
-            if self.border_style[i] == BorderStyle::None {
-                b[i] = 0.0;
+        for (w, style) in b.iter_mut().zip(self.border_style) {
+            if style == BorderStyle::None {
+                *w = 0.0;
             }
         }
         b
-    }
-
-    pub fn has_background(&self) -> bool {
-        self.background_color.a > 0.0 || self.background_image.iter().any(|b| *b != BgImage::None)
     }
 }
 
@@ -175,6 +171,78 @@ const ALL_LONGHANDS: &[&str] = &[
 ];
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+const MOTION_LONGHANDS: &[&str] = &[
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+];
+
+/// Applies one transition-* or animation-* longhand to the list built by the shorthand. Each
+/// value list repeats to cover every entry; transition-property and animation-name set the count.
+fn apply_motion_longhand(s: &mut Style, name: &str, toks: &[Tok]) {
+    let values: Vec<(Tok, Vec<Tok>)> = split_commas(trim_ws(toks))
+        .into_iter()
+        .filter_map(|part| {
+            let mut it = part.into_iter().filter(|t| *t != Tok::Ws);
+            let first = it.next()?;
+            Some((first, it.collect()))
+        })
+        .collect();
+    if values.is_empty() {
+        return;
+    }
+    let resize = |len: usize, list_len: usize| if name.ends_with("-property") || name.ends_with("-name") { len } else { list_len.max(1) };
+    if name.starts_with("transition") {
+        let n = resize(values.len(), s.transition.len());
+        let default = Transition { property: "all".into(), duration: 0.0, delay: 0.0, timing: Timing::Bezier(0.25, 0.1, 0.25, 1.0) };
+        let old = std::mem::take(&mut s.transition);
+        s.transition = (0..n).map(|i| if old.is_empty() { default.clone() } else { old[i % old.len()].clone() }).collect();
+        for (i, tr) in s.transition.iter_mut().enumerate() {
+            let (t, args) = &values[i % values.len()];
+            match name {
+                "transition-property" => {
+                    if let Tok::Ident(p) = t {
+                        tr.property = p.to_ascii_lowercase();
+                    }
+                }
+                "transition-duration" => tr.duration = time_secs(t).unwrap_or(tr.duration),
+                "transition-delay" => tr.delay = time_secs(t).unwrap_or(tr.delay),
+                _ => tr.timing = parse_timing(t, args).unwrap_or(tr.timing),
+            }
+        }
+    } else {
+        let n = resize(values.len(), s.animation.len());
+        let default = Animation {
+            name: String::new(),
+            duration: 0.0,
+            delay: 0.0,
+            timing: Timing::Bezier(0.25, 0.1, 0.25, 1.0),
+            iterations: 1.0,
+            fill_forwards: false,
+        };
+        let old = std::mem::take(&mut s.animation);
+        s.animation = (0..n).map(|i| if old.is_empty() { default.clone() } else { old[i % old.len()].clone() }).collect();
+        for (i, a) in s.animation.iter_mut().enumerate() {
+            let (t, args) = &values[i % values.len()];
+            match (name, t) {
+                ("animation-name", Tok::Ident(n)) => a.name = n.clone(),
+                ("animation-duration", t) => a.duration = time_secs(t).unwrap_or(a.duration),
+                ("animation-delay", t) => a.delay = time_secs(t).unwrap_or(a.delay),
+                ("animation-timing-function", t) => a.timing = parse_timing(t, args).unwrap_or(a.timing),
+                ("animation-iteration-count", Tok::Ident(n)) if n == "infinite" => a.iterations = f32::INFINITY,
+                ("animation-iteration-count", Tok::Num(n, _)) => a.iterations = *n,
+                _ => {}
+            }
+        }
+    }
+}
 const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
 
 fn words(toks: &[Tok]) -> Vec<Vec<Tok>> {
@@ -261,11 +329,10 @@ fn expand(decl: &Decl, out: &mut Vec<(&'static str, LVal)>) {
                 return;
             }
             let mut toks = v.clone();
-            if prop == "border-radius" {
-                if let Some(p) = toks.iter().position(|t| *t == Tok::Delim('/')) {
+            if prop == "border-radius"
+                && let Some(p) = toks.iter().position(|t| *t == Tok::Delim('/')) {
                     toks.truncate(p);
                 }
-            }
             let ws = words(&toks);
             if let Some(vals) = box4(&ws.iter().map(|w| w.as_slice()).collect::<Vec<_>>()) {
                 for i in 0..4 {
@@ -351,6 +418,7 @@ fn expand(decl: &Decl, out: &mut Vec<(&'static str, LVal)>) {
             let mut style = LVal::Initial;
             let mut size = None;
             let mut fam_start = None;
+            let mut line_height = false;
             for (i, t) in v.iter().enumerate() {
                 match t {
                     Tok::Num(n, u) if u.is_empty() && size.is_none() && fam_start.is_none() && *n >= 100.0 => {
@@ -362,6 +430,8 @@ fn expand(decl: &Decl, out: &mut Vec<(&'static str, LVal)>) {
                     Tok::Ident(n) if fam_start.is_none() && (n == "italic" || n == "oblique") => style = LVal::Toks(vec![t.clone()]),
                     Tok::Num(..) | Tok::Pct(_) if size.is_none() && fam_start.is_none() => size = Some(t.clone()),
                     Tok::Ws => {}
+                    Tok::Delim('/') if size.is_some() && fam_start.is_none() => line_height = true,
+                    Tok::Num(..) | Tok::Pct(_) | Tok::Ident(_) if line_height => line_height = false,
                     _ if size.is_some() && fam_start.is_none() => fam_start = Some(i),
                     _ => {}
                 }
@@ -375,10 +445,9 @@ fn expand(decl: &Decl, out: &mut Vec<(&'static str, LVal)>) {
             let name = if let Some(n) = ALL_LONGHANDS.iter().find(|l| **l == prop) {
                 *n
             } else {
-                match prop {
-                    "transition-property" | "transition-duration" | "transition-timing-function" => "transition",
-                    "animation-name" | "animation-duration" => "animation",
-                    _ => return,
+                match MOTION_LONGHANDS.iter().find(|l| **l == prop) {
+                    Some(n) => *n,
+                    None => return,
                 }
             };
             out.push((name, kw.unwrap_or_else(|| LVal::Toks(v.clone()))));
@@ -439,11 +508,14 @@ impl Engine {
     }
 
     pub fn compute<D: Dom>(&self, dom: &D, n: usize, parent: Option<&Style>) -> Style {
-        let defaults = self.font_defaults.clone().unwrap_or(FontDefaults {
-            family: vec!["sans-serif".into()],
-            size: 13.333,
-            weight: 400,
-        });
+        let fallback;
+        let defaults = match &self.font_defaults {
+            Some(d) => d,
+            None => {
+                fallback = FontDefaults { family: vec!["sans-serif".into()], size: 13.333, weight: 400 };
+                &fallback
+            }
+        };
         let tag_h = tag_hash(dom.tag(n));
         let scopes = dom.scopes(n);
         let mut matched: Vec<(u8, (u16, u16, u16), u16, u32, usize)> = Vec::new();
@@ -460,7 +532,7 @@ impl Engine {
                 matched.push((r.origin, r.spec, r.sheet, r.rule, order));
             }
         }
-        matched.sort_by(|a, b| (a.0, a.1, a.4).cmp(&(b.0, b.1, b.4)));
+        matched.sort_by_key(|a| (a.0, a.1, a.4));
         let mut winners: HashMap<&'static str, LVal> = HashMap::new();
         let mut buf = Vec::new();
         for (_, _, si, ri, _) in &matched {
@@ -469,11 +541,14 @@ impl Engine {
                 buf.clear();
                 expand(d, &mut buf);
                 for (k, v) in buf.drain(..) {
+                    if k == "transition" || k == "animation" {
+                        winners.retain(|n, _| !n.starts_with(k) || *n == k);
+                    }
                     winners.insert(k, v);
                 }
             }
         }
-        let initial = Style::initial(&defaults);
+        let initial = Style::initial(defaults);
         let mut s = initial.clone();
         if let Some(p) = parent {
             s.color = p.color;
@@ -500,7 +575,7 @@ impl Engine {
         }
         let mut deferred_border_colors = Vec::new();
         for (name, v) in w {
-            if order_first.contains(name) {
+            if order_first.contains(name) || MOTION_LONGHANDS.contains(name) {
                 continue;
             }
             if name.ends_with("-color") && name.starts_with("border") {
@@ -516,6 +591,12 @@ impl Engine {
         for (name, v) in deferred_border_colors {
             self.apply_one(s, name, v, parent, initial);
         }
+        // Longhands adjust the list the shorthand produced; one declared before the shorthand was dropped.
+        for name in MOTION_LONGHANDS {
+            if let Some(LVal::Toks(t)) = w.get(name) {
+                apply_motion_longhand(s, name, t);
+            }
+        }
     }
 
     fn apply_one(&self, s: &mut Style, name: &str, v: &LVal, parent: &Style, initial: &Style) {
@@ -527,7 +608,11 @@ impl Engine {
             LVal::Toks(_) => None,
         };
         if let Some(src) = src {
-            copy_prop(s, src, name);
+            if name.starts_with("border") && name.ends_with("-color") && !matches!(v, LVal::Inherit) {
+                s.border_color[SIDES.iter().position(|x| name.contains(&format!("-{x}"))).unwrap_or(0)] = s.color;
+            } else {
+                copy_prop(s, src, name);
+            }
             return;
         }
         let LVal::Toks(t) = v else { return };
@@ -571,7 +656,7 @@ impl Engine {
                 }
             }
             "font-family" => {
-                let fams: Vec<String> = super::parse::split_commas_pub(t)
+                let fams: Vec<String> = super::parse::split_commas(t)
                     .iter()
                     .filter_map(|p| {
                         let names: Vec<String> = p
@@ -806,16 +891,14 @@ fn tag_hash(s: &str) -> u32 {
 }
 
 fn matches_compound<D: Dom>(dom: &D, n: usize, c: &Compound) -> bool {
-    if let Some(t) = &c.tag {
-        if dom.tag(n) != t {
+    if let Some(t) = &c.tag
+        && dom.tag(n) != t {
             return false;
         }
-    }
-    if let Some(id) = &c.id {
-        if dom.id(n) != Some(id.as_str()) {
+    if let Some(id) = &c.id
+        && dom.id(n) != Some(id.as_str()) {
             return false;
         }
-    }
     for cls in &c.classes {
         if !dom.has_class(n, cls) {
             return false;
@@ -905,5 +988,79 @@ fn matches_selector<D: Dom>(dom: &D, n: usize, parts: &[(Compound, Comb)]) -> bo
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct One;
+
+    impl Dom for One {
+        fn tag(&self, _: usize) -> &str {
+            "box"
+        }
+        fn id(&self, _: usize) -> Option<&str> {
+            None
+        }
+        fn has_class(&self, _: usize, _: &str) -> bool {
+            false
+        }
+        fn parent(&self, _: usize) -> Option<usize> {
+            None
+        }
+        fn prev_sibling(&self, _: usize) -> Option<usize> {
+            None
+        }
+        fn next_sibling(&self, _: usize) -> Option<usize> {
+            None
+        }
+        fn state(&self, _: usize) -> u32 {
+            0
+        }
+        fn scopes(&self, _: usize) -> &[u32] {
+            &[]
+        }
+    }
+
+    fn style(css: &str) -> Style {
+        let mut e = Engine::default();
+        e.add_sheet(ORIGIN_USER, Sheet::parse(css, None), 0);
+        e.compute(&One, 0, None)
+    }
+
+    #[test]
+    fn border_without_color_uses_current_color() {
+        let s = style("box { color: #f00; border: 1px solid; }");
+        assert_eq!(s.border_color[0], s.color);
+        let s = style("box { color: #f00; border-color: initial; }");
+        assert_eq!(s.border_color[2], s.color);
+    }
+
+    #[test]
+    fn transition_longhands_adjust_shorthand() {
+        let s = style("box { transition: opacity 200ms; transition-timing-function: linear; }");
+        assert_eq!(s.transition.len(), 1);
+        assert_eq!(s.transition[0].property, "opacity");
+        assert!((s.transition[0].duration - 0.2).abs() < 1e-6);
+        assert_eq!(s.transition[0].timing, Timing::Linear);
+        let s = style("box { transition-duration: 1s; transition: opacity 200ms; }");
+        assert!((s.transition[0].duration - 0.2).abs() < 1e-6);
+        let s = style("box { animation: blink 1s infinite; animation-duration: 2s; }");
+        assert_eq!(s.animation[0].name, "blink");
+        assert_eq!(s.animation[0].duration, 2.0);
+    }
+
+    #[test]
+    fn font_shorthand_skips_line_height() {
+        let s = style("box { font: bold 12px/1.2 Sans; }");
+        assert_eq!(s.font_family, vec!["Sans".to_string()]);
+    }
+
+    #[test]
+    fn non_ascii_hex_color_is_rejected() {
+        assert_eq!(Rgba::parse_hex("#äb0"), None);
+        style("box { color: #äb0; }");
     }
 }

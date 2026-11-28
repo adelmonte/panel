@@ -23,7 +23,6 @@ impl ModuleError {
 pub struct CompositorClient;
 
 impl CompositorClient {
-
     pub fn focus_window(&self, window_id: u64) -> Result<(), ModuleError> {
         send_action(Action::FocusWindow { id: window_id })
     }
@@ -166,102 +165,48 @@ impl CompositorClient {
         send_action(action)
     }
 
-    pub fn reposition_window(&self, window_id: u64, position_delta: i32, keep_stacked: bool) -> Result<(), ModuleError> {
-        if position_delta == 0 {
-            return Ok(());
-        }
-
-        let all_windows = query_windows()?;
-        let Some(target) = all_windows.iter().find(|w| w.id == window_id) else {
-            tracing::warn!("target window not found in window list");
-            return Ok(());
-        };
-        let (current_col, _) = target.layout.pos_in_scrolling_layout.unwrap_or((1, 1));
-        let target_index = (current_col as i32 + position_delta).max(1) as usize;
-
-        self.move_column_to_absolute_index(window_id, target_index, keep_stacked)
-    }
-
-    pub fn move_column_to_absolute_index(&self, window_id: u64, target_index: usize, keep_stacked: bool) -> Result<(), ModuleError> {
-        let all_windows = query_windows()?;
-        let currently_focused = all_windows.iter().find(|w| w.is_focused).map(|w| w.id);
-
-        self.move_column_inner(window_id, target_index, keep_stacked)?;
-
-        if let Some(original_focus) = currently_focused {
-            if original_focus != window_id {
-                self.focus_window(original_focus)?;
+    /// Moves each window's column right after the column of its paired window (to the
+    /// first column for `None`), one after another, then restores the focus.
+    pub fn place_windows(&self, plan: &[(u64, Option<u64>)], keep_stacked: bool) -> Result<(), ModuleError> {
+        let original_focus = query_windows()?.iter().find(|w| w.is_focused).map(|w| w.id);
+        let mut moved = false;
+        for &(window_id, after) in plan {
+            if let Err(e) = self.place_window(window_id, after, keep_stacked, &mut moved) {
+                tracing::error!("moving window {} failed: {}", window_id, e);
             }
+        }
+        if let Some(focus) = original_focus.filter(|_| moved) {
+            self.focus_window(focus)?;
         }
         Ok(())
     }
 
-    pub fn reposition_windows_group(&self, moves: &[(u64, usize)], keep_stacked: bool) -> Result<(), ModuleError> {
-        if moves.is_empty() {
-            return Ok(());
+    fn place_window(&self, window_id: u64, after: Option<u64>, keep_stacked: bool, moved: &mut bool) -> Result<(), ModuleError> {
+        fn find(windows: &[niri_ipc::Window], id: u64) -> Option<(Option<u64>, (usize, usize))> {
+            windows.iter().find(|w| w.id == id).and_then(|w| Some((w.workspace_id, w.layout.pos_in_scrolling_layout?)))
         }
-
-        let all_windows = query_windows()?;
-        let currently_focused = all_windows.iter().find(|w| w.is_focused).map(|w| w.id);
-
-        let filtered: Vec<(u64, usize)> = if keep_stacked {
-            let mut best_per_col: HashMap<usize, (u64, usize)> = HashMap::new();
-            for &(wid, target) in moves {
-                let Some(w) = all_windows.iter().find(|w| w.id == wid) else { continue };
-                let Some((col, _)) = w.layout.pos_in_scrolling_layout else { continue };
-                best_per_col
-                    .entry(col)
-                    .and_modify(|e| if target < e.1 { *e = (wid, target); })
-                    .or_insert((wid, target));
-            }
-            best_per_col.into_values().collect()
-        } else {
-            moves.to_vec()
-        };
-
-        let sum_current: i32 = filtered
-            .iter()
-            .filter_map(|(wid, _)| all_windows.iter().find(|w| w.id == *wid))
-            .filter_map(|w| w.layout.pos_in_scrolling_layout.map(|(c, _)| c as i32))
-            .sum();
-        let sum_target: i32 = filtered.iter().map(|(_, t)| *t as i32).sum();
-
-        let mut ordered = filtered;
-        if sum_target >= sum_current {
-            ordered.sort_by(|a, b| b.1.cmp(&a.1));
-        } else {
-            ordered.sort_by(|a, b| a.1.cmp(&b.1));
-        }
-
-        for (window_id, target_index) in ordered {
-            if let Err(e) = self.move_column_inner(window_id, target_index, keep_stacked) {
-                tracing::error!("group move failed for window {}: {}", window_id, e);
-            }
-        }
-
-        if let Some(original_focus) = currently_focused {
-            let _ = self.focus_window(original_focus);
-        }
-        Ok(())
-    }
-
-    fn move_column_inner(&self, window_id: u64, target_index: usize, keep_stacked: bool) -> Result<(), ModuleError> {
-        let all_windows = query_windows()?;
-        let Some(target) = all_windows.iter().find(|w| w.id == window_id) else {
-            tracing::warn!("window {} not found in window list", window_id);
-            return Ok(());
-        };
-        let (_, tile_position) = target.layout.pos_in_scrolling_layout.unwrap_or((1, 1));
-        let is_stacked = tile_position > 1;
-
-        self.focus_window(window_id)?;
-
-        if is_stacked && !keep_stacked {
+        let mut windows = query_windows()?;
+        let Some((workspace, (_, tile))) = find(&windows, window_id) else { return Ok(()) };
+        if tile > 1 && !keep_stacked {
+            self.focus_window(window_id)?;
+            *moved = true;
             send_action(Action::ExpelWindowFromColumn {})?;
+            windows = query_windows()?;
         }
-
-        let target_index = target_index.max(1);
-        send_action(Action::MoveColumnToIndex { index: target_index })?;
+        let Some((_, (current, _))) = find(&windows, window_id) else { return Ok(()) };
+        let target = match after {
+            None => 1,
+            Some(a) => match find(&windows, a) {
+                Some((ws, (col, _))) if ws == workspace && col < current => col + 1,
+                Some((ws, (col, _))) if ws == workspace && col > current => col,
+                _ => return Ok(()),
+            },
+        };
+        if target != current {
+            self.focus_window(window_id)?;
+            *moved = true;
+            send_action(Action::MoveColumnToIndex { index: target })?;
+        }
         Ok(())
     }
 }
@@ -306,9 +251,15 @@ enum TrackerState {
     Ready {
         windows: BTreeMap<u64, niri_ipc::Window>,
         workspaces: BTreeMap<u64, Workspace>,
-        active_per_workspace: BTreeMap<u64, u64>,
         last_focused_per_workspace: BTreeMap<u64, u64>,
     },
+}
+
+/// Records `id` as the last focused tiled window of its workspace.
+fn remember_focus(windows: &BTreeMap<u64, niri_ipc::Window>, last_focused: &mut BTreeMap<u64, u64>, id: u64) {
+    if let Some(ws_id) = windows.get(&id).filter(|w| w.layout.pos_in_scrolling_layout.is_some()).and_then(|w| w.workspace_id) {
+        last_focused.insert(ws_id, id);
+    }
 }
 
 impl WindowTracker {
@@ -321,15 +272,14 @@ impl WindowTracker {
         let state = (!workspaces.is_empty() || !windows.is_empty()).then(|| TrackerState::Ready {
             windows: windows.clone(),
             workspaces: workspaces.clone(),
-            active_per_workspace: workspaces.values().filter_map(|w| w.active_window_id.map(|a| (w.id, a))).collect(),
             last_focused_per_workspace: BTreeMap::new(),
         });
         Self { state, floating_anchors: HashMap::new() }
     }
 
     pub fn snapshot(&mut self, filter_workspace: bool) -> Option<WindowSnapshot> {
-        if let Some(TrackerState::Ready { windows, workspaces, active_per_workspace, last_focused_per_workspace }) = &self.state {
-            Some(Self::generate_snapshot(windows, workspaces, active_per_workspace, last_focused_per_workspace, &mut self.floating_anchors, filter_workspace))
+        if let Some(TrackerState::Ready { windows, workspaces, last_focused_per_workspace }) = &self.state {
+            Some(Self::generate_snapshot(windows, workspaces, last_focused_per_workspace, &mut self.floating_anchors, filter_workspace))
         } else {
             None
         }
@@ -345,13 +295,11 @@ impl WindowTracker {
                     Some(WorkspacesOnly(ws)) => Some(Ready {
                         windows: windows.iter().map(|w| (w.id, w.clone())).collect(),
                         workspaces: ws.into_iter().map(|w| (w.id, w)).collect(),
-                        active_per_workspace: BTreeMap::new(),
                         last_focused_per_workspace: BTreeMap::new(),
                     }),
-                    Some(Ready { workspaces, active_per_workspace, last_focused_per_workspace, .. }) => Some(Ready {
+                    Some(Ready { workspaces, last_focused_per_workspace, .. }) => Some(Ready {
                         windows: windows.iter().map(|w| (w.id, w.clone())).collect(),
                         workspaces,
-                        active_per_workspace,
                         last_focused_per_workspace,
                     }),
                     _ => Some(WindowsOnly(windows)),
@@ -362,21 +310,20 @@ impl WindowTracker {
                     Some(WindowsOnly(wins)) => Some(Ready {
                         windows: wins.iter().map(|w| (w.id, w.clone())).collect(),
                         workspaces: workspaces.into_iter().map(|w| (w.id, w)).collect(),
-                        active_per_workspace: BTreeMap::new(),
                         last_focused_per_workspace: BTreeMap::new(),
                     }),
-                    Some(Ready { windows, active_per_workspace, last_focused_per_workspace, .. }) => Some(Ready {
+                    Some(Ready { windows, last_focused_per_workspace, .. }) => Some(Ready {
                         windows,
                         workspaces: workspaces.into_iter().map(|w| (w.id, w)).collect(),
-                        active_per_workspace,
                         last_focused_per_workspace,
                     }),
                     _ => Some(WorkspacesOnly(workspaces)),
                 };
             }
             Event::WindowClosed { id } => {
-                if let Some(Ready { windows, .. }) = &mut self.state {
+                if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
                     windows.remove(&id);
+                    last_focused_per_workspace.retain(|_, w| *w != id);
                 }
                 self.floating_anchors.remove(&id);
                 self.floating_anchors.retain(|_, anchor_id| *anchor_id != id);
@@ -385,15 +332,8 @@ impl WindowTracker {
                 if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
                     if window.is_focused {
                         if let Some(old_focused) = windows.values().find(|w| w.is_focused).map(|w| w.id) {
-                            if let Some(old_window) = windows.get(&old_focused) {
-                                if old_window.layout.pos_in_scrolling_layout.is_some() {
-                                    if let Some(ws_id) = old_window.workspace_id {
-                                        last_focused_per_workspace.insert(ws_id, old_focused);
-                                    }
-                                }
-                            }
+                            remember_focus(windows, last_focused_per_workspace, old_focused);
                         }
-
                         for w in windows.values_mut() {
                             w.is_focused = false;
                         }
@@ -404,57 +344,41 @@ impl WindowTracker {
             Event::WindowFocusChanged { id } => {
                 if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
                     if let Some(old_focused) = windows.values().find(|w| w.is_focused).map(|w| w.id) {
-                        if let Some(window) = windows.get(&old_focused) {
-                            if window.layout.pos_in_scrolling_layout.is_some() {
-                                if let Some(ws_id) = window.workspace_id {
-                                    last_focused_per_workspace.insert(ws_id, old_focused);
-                                }
-                            }
-                        }
+                        remember_focus(windows, last_focused_per_workspace, old_focused);
                     }
-
                     for window in windows.values_mut() {
                         window.is_focused = Some(window.id) == id;
                     }
-
                     if let Some(focused_id) = id {
-                        if let Some(window) = windows.get(&focused_id) {
-                            if window.layout.pos_in_scrolling_layout.is_some() {
-                                if let Some(ws_id) = window.workspace_id {
-                                    last_focused_per_workspace.insert(ws_id, focused_id);
-                                }
-                            }
-                        }
+                        remember_focus(windows, last_focused_per_workspace, focused_id);
                     }
                 }
             }
-            Event::WorkspaceActivated { id, .. } => {
+            Event::WorkspaceActivated { id, focused } => {
                 if let Some(Ready { workspaces, .. }) = &mut self.state {
                     let activated_output = workspaces.get(&id).and_then(|ws| ws.output.clone());
-
                     for ws in workspaces.values_mut() {
                         if ws.output == activated_output {
                             ws.is_active = ws.id == id;
+                        }
+                        if focused {
+                            ws.is_focused = ws.id == id;
                         }
                     }
                 }
             }
             Event::WorkspaceActiveWindowChanged { workspace_id, active_window_id } => {
-                tracing::debug!("workspace {} active window changed to {:?}", workspace_id, active_window_id);
-                if let Some(Ready { active_per_workspace, .. }) = &mut self.state {
-                    if let Some(win_id) = active_window_id {
-                        active_per_workspace.insert(workspace_id, win_id);
-                    } else {
-                        active_per_workspace.remove(&workspace_id);
-                    }
-                    tracing::debug!("active window map: {:?}", active_per_workspace);
+                if let Some(Ready { workspaces, .. }) = &mut self.state
+                    && let Some(ws) = workspaces.get_mut(&workspace_id)
+                {
+                    ws.active_window_id = active_window_id;
                 }
             }
             Event::WindowUrgencyChanged { id, urgent } => {
-                if let Some(Ready { windows, .. }) = &mut self.state {
-                    if let Some(window) = windows.get_mut(&id) {
-                        window.is_urgent = urgent;
-                    }
+                if let Some(Ready { windows, .. }) = &mut self.state
+                    && let Some(window) = windows.get_mut(&id)
+                {
+                    window.is_urgent = urgent;
                 }
             }
             Event::WindowLayoutsChanged { changes } => {
@@ -471,17 +395,12 @@ impl WindowTracker {
             _ => {}
         }
 
-        if let Some(Ready { windows, workspaces, active_per_workspace, last_focused_per_workspace }) = &self.state {
-            Some(Self::generate_snapshot(windows, workspaces, active_per_workspace, last_focused_per_workspace, &mut self.floating_anchors, filter_workspace))
-        } else {
-            None
-        }
+        self.snapshot(filter_workspace)
     }
 
     fn generate_snapshot(
         windows: &BTreeMap<u64, niri_ipc::Window>,
         workspaces: &BTreeMap<u64, Workspace>,
-        active_per_workspace: &BTreeMap<u64, u64>,
         last_focused_per_workspace: &BTreeMap<u64, u64>,
         floating_anchors: &mut HashMap<u64, u64>,
         filter_workspace: bool,
@@ -500,21 +419,14 @@ impl WindowTracker {
         let mut window_workspace_pairs: Vec<_> = windows
             .values()
             .filter_map(|window| {
-                window.workspace_id.and_then(|ws_id| {
-                    workspaces.get(&ws_id).and_then(|ws| {
-                        if filter_workspace {
-                            let is_active_on_output = ws.output.as_ref()
-                                .and_then(|output| active_workspace_per_output.get(output))
-                                .map(|active_ws_id| *active_ws_id == ws.id)
-                                .unwrap_or(false);
-                            
-                            if !is_active_on_output {
-                                return None;
-                            }
-                        }
-                        Some(WindowWithWorkspace { window, workspace: ws })
-                    })
-                })
+                let ws = workspaces.get(&window.workspace_id?)?;
+                if filter_workspace {
+                    let is_active_on_output = ws.output.as_ref().and_then(|output| active_workspace_per_output.get(output)) == Some(&ws.id);
+                    if !is_active_on_output {
+                        return None;
+                    }
+                }
+                Some(WindowWithWorkspace { window, workspace: ws })
             })
             .collect();
 
@@ -530,9 +442,9 @@ impl WindowTracker {
                 })
                 .unwrap_or_else(|| {
                     window_workspace_pairs.iter()
-                        .filter(|p| p.workspace.id == ws_id && p.window.layout.pos_in_scrolling_layout.is_some())
+                        .filter(|p| p.workspace.id == ws_id)
                         .filter_map(|p| p.window.layout.pos_in_scrolling_layout)
-                        .max_by_key(|pos| (pos.0, pos.1))
+                        .max()
                         .unwrap_or((0, 0))
                 });
 
@@ -569,38 +481,29 @@ impl WindowTracker {
                 .then_with(|| {
                     let a_pos = a.window.layout.pos_in_scrolling_layout.or_else(|| position_map.get(&a.window.id).copied()).unwrap_or((usize::MAX, 0));
                     let b_pos = b.window.layout.pos_in_scrolling_layout.or_else(|| position_map.get(&b.window.id).copied()).unwrap_or((usize::MAX, 0));
-                    a_pos.0.cmp(&b_pos.0).then_with(|| a_pos.1.cmp(&b_pos.1))
+                    a_pos.cmp(&b_pos)
                 })
                 .then_with(|| a.window.id.cmp(&b.window.id))
         });
 
-        let active_workspace = workspaces.values().find(|ws| ws.is_active).map(|ws| ws.id);
-        let overview_active = active_workspace.and_then(|ws_id| active_per_workspace.get(&ws_id).copied());
+        // With no window focused (e.g. an empty workspace or a layer-shell surface has focus),
+        // highlight the window niri would focus on the focused workspace.
         let has_focused = window_workspace_pairs.iter().any(|pair| pair.window.is_focused);
-
-        let highlight_window = if !has_focused {
-            overview_active.or_else(|| {
-                active_workspace.and_then(|ws_id| last_focused_per_workspace.get(&ws_id).copied())
-            }).or_else(|| {
-                active_workspace.and_then(|active_ws| {
-                    window_workspace_pairs.iter()
-                        .find(|pair| pair.workspace.id == active_ws)
-                        .map(|pair| pair.window.id)
-                })
-            })
-        } else {
+        let highlight_window = if has_focused {
             None
+        } else {
+            workspaces.values().find(|ws| ws.is_focused).and_then(|ws| {
+                ws.active_window_id
+                    .or_else(|| last_focused_per_workspace.get(&ws.id).copied())
+                    .or_else(|| window_workspace_pairs.iter().find(|pair| pair.workspace.id == ws.id).map(|pair| pair.window.id))
+            })
         };
-
-        tracing::debug!("snapshot: active_ws={:?}, overview={:?}, last_focused={:?}, highlight={:?}",
-            active_workspace, overview_active, last_focused_per_workspace, highlight_window);
 
         window_workspace_pairs
             .into_iter()
             .map(|pair| {
                 let mut window_copy = pair.window.clone();
                 if !window_copy.is_focused && Some(window_copy.id) == highlight_window {
-                    tracing::debug!("highlighting window {}", window_copy.id);
                     window_copy.is_focused = true;
                 }
                 WindowInfo {
@@ -611,6 +514,7 @@ impl WindowTracker {
             .collect()
     }
 }
+
 
 pub type WindowSnapshot = Vec<WindowInfo>;
 

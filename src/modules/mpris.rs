@@ -8,7 +8,8 @@ use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{OwnedValue, Value as ZValue};
 use zbus::MatchRule;
 
-use super::base::LabelBase;
+use super::DbusStop;
+use super::base::{LabelBase, UserEvent};
 use super::{Cx, Module, Msg, PEv, Sender};
 use crate::format::{format, Arg};
 use crate::markup::escape;
@@ -22,7 +23,8 @@ pub struct Mpris {
     id: u64,
     base: LabelBase,
     tx: Sender,
-    stop: Arc<Mutex<bool>>,
+    stop: Arc<DbusStop>,
+    last: Option<Playing>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -51,6 +53,11 @@ fn query(conn: &Connection, want: Option<&str>) -> Option<Playing> {
         Some(p) => names.into_iter().filter(|n| n[PREFIX.len()..] == *p || n[PREFIX.len()..].starts_with(&format!("{p}."))).collect(),
         None => names.into_iter().filter(|n| !n.ends_with(".playerctld")).collect(),
     };
+    let rank = |s: &str| match s {
+        "Playing" => 2,
+        "Paused" => 1,
+        _ => 0,
+    };
     let mut best: Option<Playing> = None;
     for name in names {
         let Ok(proxy) = Proxy::new(conn, name.as_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player") else { continue };
@@ -64,95 +71,98 @@ fn query(conn: &Connection, want: Option<&str>) -> Option<Playing> {
             title: get("xesam:title"),
             album: get("xesam:album"),
         };
-        let playing = p.status == "Playing";
-        if best.is_none() || (playing && best.as_ref().is_some_and(|b| b.status != "Playing")) {
+        if best.as_ref().is_none_or(|b| rank(&p.status) > rank(&b.status)) {
             best = Some(p);
         }
     }
     best
 }
 
-impl Mpris {
-    pub fn new(name: &str, cfg: Value, tx: Sender) -> Mpris {
-        let base = LabelBase::new(name, "mpris", cfg, "{}");
-        Mpris { id: super::next_id(), base, tx, stop: Arc::new(Mutex::new(false)) }
+/// Sends the current player whenever it changes, until the connection closes.
+fn watch(conn: &Connection, want: Option<&str>, id: u64, tx: &Sender, stop: &Arc<DbusStop>) {
+    let last: Arc<Mutex<Option<Option<Playing>>>> = Arc::new(Mutex::new(None));
+    let push = {
+        let (conn, tx, want, stop) = (conn.clone(), tx.clone(), want.map(str::to_string), stop.clone());
+        move || -> bool {
+            if stop.is_set() {
+                return false;
+            }
+            let now = query(&conn, want.as_deref());
+            let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+            if l.as_ref() != Some(&now) {
+                *l = Some(now.clone());
+                return tx.send(Msg::Module(id, Box::new(now))).is_ok();
+            }
+            true
+        }
+    };
+    if !push() {
+        return;
     }
-
-    fn start(&self) {
-        let want = self.base.cfg.get("player").and_then(Value::as_str).map(str::to_string);
-        let tx = self.tx.clone();
-        let id = self.id;
-        let stop = self.stop.clone();
-        std::thread::Builder::new()
-            .name("mpris".into())
-            .spawn(move || loop {
-                if *stop.lock().unwrap() {
+    let owners = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus")
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.arg0ns(PREFIX.trim_end_matches('.')))
+        .map(|b| b.build());
+    let props = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus.Properties")
+        .and_then(|b| b.member("PropertiesChanged"))
+        .and_then(|b| b.path("/org/mpris/MediaPlayer2"))
+        .map(|b| b.build());
+    let (Ok(owners), Ok(props)) = (owners, props) else { return };
+    let push2 = push.clone();
+    let conn2 = conn.clone();
+    std::thread::spawn(move || {
+        if let Ok(it) = MessageIterator::for_match_rule(owners, &conn2, None) {
+            for _ in it {
+                std::thread::sleep(Duration::from_millis(100));
+                if !push2() {
                     return;
                 }
-                let Ok(conn) = Connection::session() else {
-                    std::thread::sleep(Duration::from_secs(5));
-                    continue;
-                };
-                let last: Arc<Mutex<Option<Option<Playing>>>> = Arc::new(Mutex::new(None));
-                let push = {
-                    let (conn, tx, want, last, stop) = (conn.clone(), tx.clone(), want.clone(), last.clone(), stop.clone());
-                    move || -> bool {
-                        if *stop.lock().unwrap() {
-                            return false;
-                        }
-                        let now = query(&conn, want.as_deref());
-                        let mut l = last.lock().unwrap();
-                        if l.as_ref() != Some(&now) {
-                            *l = Some(now.clone());
-                            return tx.send(Msg::Module(id, Box::new(now))).is_ok();
-                        }
-                        true
-                    }
-                };
+            }
+        }
+    });
+    match MessageIterator::for_match_rule(props, conn, None) {
+        Ok(it) => {
+            for _ in it {
                 if !push() {
                     return;
                 }
-                let owners = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.DBus")
-                    .and_then(|b| b.member("NameOwnerChanged"))
-                    .and_then(|b| b.arg0ns(PREFIX.trim_end_matches('.')))
-                    .map(|b| b.build());
-                let props = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.DBus.Properties")
-                    .and_then(|b| b.member("PropertiesChanged"))
-                    .and_then(|b| b.path("/org/mpris/MediaPlayer2"))
-                    .map(|b| b.build());
-                let (Ok(owners), Ok(props)) = (owners, props) else { return };
-                let push2 = push.clone();
-                let conn2 = conn.clone();
-                std::thread::spawn(move || {
-                    if let Ok(it) = MessageIterator::for_match_rule(owners, &conn2, None) {
-                        for _ in it {
-                            std::thread::sleep(Duration::from_millis(100));
-                            if !push2() {
-                                return;
-                            }
+            }
+        }
+        Err(e) => tracing::warn!(%e, "mpris: cannot watch players"),
+    }
+}
+
+impl Mpris {
+    pub fn new(name: &str, cfg: Value, tx: Sender) -> Mpris {
+        let base = LabelBase::new(name, "mpris", cfg, "{}");
+        Mpris { id: super::next_id(), base, tx, stop: Arc::default(), last: None }
+    }
+
+    fn start(&self) {
+        let want = self.base.cfg_str("player");
+        let (tx, id, stop) = (self.tx.clone(), self.id, self.stop.clone());
+        std::thread::Builder::new()
+            .name("mpris".into())
+            .spawn(move || {
+                while !stop.is_set() {
+                    if let Ok(conn) = Connection::session() {
+                        if !stop.attach(&conn) {
+                            return;
                         }
+                        watch(&conn, want.as_deref(), id, &tx, &stop);
                     }
-                });
-                match MessageIterator::for_match_rule(props, &conn, None) {
-                    Ok(it) => {
-                        for _ in it {
-                            if !push() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!(%e, "mpris: cannot watch players"),
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
             })
             .ok();
     }
 
     fn update(&mut self, ui: &mut Ui, p: Option<Playing>) {
+        self.last = p.clone();
         let Some(p) = p.filter(|p| p.status == "Playing" || p.status == "Paused") else {
             self.base.set_visible(ui, false);
             return;
@@ -202,20 +212,20 @@ impl Module for Mpris {
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        if let PEv::Press { button, .. } = ev {
-            if button.number() == 1 && self.base.cfg.get("on-click").is_none() {
-                if let Some(app) = self.base.cfg.get("focus-app-id").and_then(Value::as_str) {
-                    let win = cx.shared.niri.windows.values().find(|w| w.app_id.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(app)));
-                    if let Some(w) = win {
-                        let _ = crate::services::niri::action(niri_ipc::Action::FocusWindow { id: w.id });
-                    }
-                }
+        if self.base.unbound_press(ev, 1)
+            && let Some(app) = self.base.config_str("focus-app-id")
+        {
+            let win = cx.shared.niri.windows.values().find(|w| w.app_id.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(app)));
+            if let Some(w) = win {
+                let _ = crate::services::niri::action(niri_ipc::Action::FocusWindow { id: w.id });
             }
         }
-        self.base.handle_pointer(ui, ev, cx);
+        if let Some(UserEvent::Click) = self.base.handle_pointer(ui, ev, cx) {
+            self.update(ui, self.last.clone());
+        }
     }
 
     fn shutdown(&mut self) {
-        *self.stop.lock().unwrap() = true;
+        self.stop.set();
     }
 }

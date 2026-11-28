@@ -1,6 +1,38 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+/// The process group of a module's running command, so another thread can stop it.
+/// Once stopped, any command started later is killed right away.
+#[derive(Default)]
+pub struct ChildSlot(Mutex<(Option<u32>, bool)>);
+
+impl ChildSlot {
+    fn lock(&self) -> MutexGuard<'_, (Option<u32>, bool)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, pid: u32) {
+        let mut g = self.lock();
+        if g.1 {
+            kill_group(pid);
+        }
+        g.0 = Some(pid);
+    }
+
+    fn clear(&self) {
+        self.lock().0 = None;
+    }
+
+    pub fn stop(&self) {
+        let mut g = self.lock();
+        g.1 = true;
+        if let Some(pid) = g.0 {
+            kill_group(pid);
+        }
+    }
+}
 
 fn base(cmd: &str, output: Option<&str>) -> Command {
     let mut c = Command::new("/bin/sh");
@@ -39,21 +71,29 @@ pub fn spawn(cmd: &str) {
 }
 
 /// Runs a command to completion, returning (exit code, stdout).
-pub fn run(cmd: &str, output: Option<&str>) -> (i32, String) {
+pub fn run(cmd: &str, output: Option<&str>, child_slot: &ChildSlot) -> (i32, String) {
     let mut c = base(cmd, output);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    match c.output() {
-        Ok(o) => (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned()),
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
         Err(e) => {
             tracing::error!(%e, cmd, "failed to run command");
-            (-1, String::new())
+            return (-1, String::new());
         }
+    };
+    child_slot.set(child.id());
+    let mut out = Vec::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_end(&mut out);
     }
+    child_slot.clear();
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+    (code, String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Starts a long running command and calls `on_line` for each stdout line.
 /// Returns the exit code when the stream ends.
-pub fn stream(cmd: &str, output: Option<&str>, child_slot: &std::sync::Mutex<Option<u32>>, mut on_line: impl FnMut(String) -> bool) -> i32 {
+pub fn stream(cmd: &str, output: Option<&str>, child_slot: &ChildSlot, mut on_line: impl FnMut(String) -> bool) -> i32 {
     let mut c = base(cmd, output);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     let mut child: Child = match c.spawn() {
@@ -63,7 +103,7 @@ pub fn stream(cmd: &str, output: Option<&str>, child_slot: &std::sync::Mutex<Opt
             return -1;
         }
     };
-    *child_slot.lock().unwrap() = Some(child.id());
+    child_slot.set(child.id());
     if let Some(out) = child.stdout.take() {
         let mut r = BufReader::new(out);
         let mut buf = Vec::new();
@@ -83,7 +123,7 @@ pub fn stream(cmd: &str, output: Option<&str>, child_slot: &std::sync::Mutex<Opt
             }
         }
     }
-    *child_slot.lock().unwrap() = None;
+    child_slot.clear();
     child.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
 }
 

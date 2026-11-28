@@ -1,12 +1,11 @@
 use serde_json::Value;
 
-use super::{Button, Cx, PEv};
-use crate::ui::{Kind, NodeId, Ui};
+use super::{Cx, PEv};
+use crate::ui::{NodeId, Ui};
 
 /// Shared behaviour of waybar's AModule/ALabel: an event box holding a label,
 /// user click/scroll commands, smooth scroll thresholds, cursor and tooltip.
 pub struct LabelBase {
-    pub name: String,
     pub css_name: String,
     pub id_class: Option<String>,
     pub cfg: Value,
@@ -53,7 +52,6 @@ impl LabelBase {
         let format = cfg.get("format").and_then(Value::as_str).unwrap_or(default_format).to_string();
         let tooltip_enabled = cfg.get("tooltip").and_then(Value::as_bool).unwrap_or(true);
         LabelBase {
-            name: name.to_string(),
             css_name: css_name.to_string(),
             id_class,
             cfg,
@@ -137,8 +135,24 @@ impl LabelBase {
         self.cfg.get(key).and_then(Value::as_str)
     }
 
-    /// Handles a pointer event like AModule. Returns true when a user event
-    /// happened that should trigger a module update (dp.emit()).
+    pub fn cfg_str(&self, key: &str) -> Option<String> {
+        self.config_str(key).map(str::to_string)
+    }
+
+    /// Whether `sig` is `SIGRTMIN` plus the configured `signal`.
+    pub fn matches_signal(&self, sig: i32) -> bool {
+        self.cfg.get("signal").and_then(Value::as_i64).is_some_and(|n| sig == libc::SIGRTMIN() + n as i32)
+    }
+
+    /// Whether `ev` presses GDK button `button` while no user command is bound to it,
+    /// so the module's built-in action applies.
+    pub fn unbound_press(&self, ev: &PEv, button: u32) -> bool {
+        let PEv::Press { button: b, .. } = ev else { return false };
+        b.number() == button && EVENTS.iter().find(|(n, _)| *n == button).is_none_or(|(_, k)| self.cfg.get(*k).is_none())
+    }
+
+    /// Handles a pointer event like AModule. Returns the user event that should
+    /// trigger a module update (dp.emit()), if any.
     pub fn handle_pointer(&mut self, ui: &mut Ui, ev: &PEv, _cx: &mut Cx) -> Option<UserEvent> {
         match ev {
             PEv::Press { button, x, y, .. } => {
@@ -151,18 +165,18 @@ impl LabelBase {
                     let fmt = if self.alt {
                         self.config_str("format-alt").unwrap_or("").to_string()
                     } else {
-                        self.cfg.get("format").and_then(Value::as_str).unwrap_or("{}").to_string()
+                        self.config_str("format").unwrap_or("{}").to_string()
                     };
                     self.format = fmt;
                 }
-                if let Some((_, key)) = EVENTS.iter().find(|(b, _)| *b == n) {
-                    if let Some(cmd) = self.config_str(key) {
-                        let a = ui.alloc(self.event_box);
-                        let cmd = substitute_xy(cmd, x - a.x, y - a.y, a.w, a.h);
-                        crate::exec::spawn(&cmd);
-                    }
+                if let Some((_, key)) = EVENTS.iter().find(|(b, _)| *b == n)
+                    && let Some(cmd) = self.config_str(key)
+                {
+                    let a = ui.alloc(self.event_box);
+                    let cmd = substitute_xy(cmd, x - a.x, y - a.y, a.w, a.h);
+                    crate::exec::spawn(&cmd);
                 }
-                Some(UserEvent::Click(*button))
+                Some(UserEvent::Click)
             }
             PEv::Release { button, x, y } => {
                 let n = button.number();
@@ -170,7 +184,7 @@ impl LabelBase {
                 let cmd = self.config_str(key)?;
                 let a = ui.alloc(self.event_box);
                 crate::exec::spawn(&substitute_xy(cmd, x - a.x, y - a.y, a.w, a.h));
-                Some(UserEvent::Release(*button))
+                Some(UserEvent::Release)
             }
             PEv::Scroll { dx, dy, .. } => {
                 let dir = self.scroll_dir(*dx, *dy)?;
@@ -183,7 +197,7 @@ impl LabelBase {
                 if let Some(cmd) = self.config_str(key) {
                     crate::exec::spawn(cmd);
                 }
-                Some(UserEvent::Scroll(dir))
+                Some(UserEvent::Scroll)
             }
             _ => None,
         }
@@ -213,17 +227,13 @@ impl LabelBase {
         }
         dir
     }
-
-    pub fn is_label(&self, ui: &Ui) -> bool {
-        matches!(ui.node(self.label).kind, Kind::Label(_))
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
-    Click(Button),
-    Release(Button),
-    Scroll(ScrollDir),
+    Click,
+    Release,
+    Scroll,
 }
 
 fn substitute_xy(cmd: &str, x: f32, y: f32, w: f32, h: f32) -> String {

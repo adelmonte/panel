@@ -76,10 +76,7 @@ fn apply_spec(a: &Arg, spec: &str) -> String {
         (Arg::Float(f), _, Some(p)) => format!("{f:.p$}"),
         (Arg::Int(i), Some('f'), p) => format!("{:.*}", p.unwrap_or(6), *i as f64),
         (Arg::Float(f), Some('f'), None) => format!("{f:.6}"),
-        (Arg::Float(f), _, None) => {
-            let s = format!("{f}");
-            s
-        }
+        (Arg::Float(f), _, None) => f.to_string(),
         (Arg::Int(i), _, _) => i.to_string(),
         (Arg::Str(st), _, Some(p)) => st.chars().take(p).collect(),
         (Arg::Str(st), _, None) => st.clone(),
@@ -91,7 +88,10 @@ fn apply_spec(a: &Arg, spec: &str) -> String {
     let pad = width - len;
     let numeric = !matches!(a, Arg::Str(_));
     if zero && align.is_none() && numeric {
-        let (sign, rest) = if body.starts_with('-') { ("-", &body[1..]) } else { ("", body.as_str()) };
+        let (sign, rest) = match body.strip_prefix('-') {
+            Some(rest) => ("-", rest),
+            None => ("", body.as_str()),
+        };
         return format!("{sign}{}{rest}", "0".repeat(pad));
     }
     let align = align.unwrap_or(if numeric { '>' } else { '<' });
@@ -163,14 +163,12 @@ pub fn get_icon(icons: Option<&Value>, percentage: u16, alts: &[&str], max: u16)
     if let Value::Object(map) = icons {
         let mut found = None;
         for alt in alts {
-            if !alt.is_empty() {
-                if let Some(v) = map.get(*alt) {
-                    if v.is_string() || v.is_array() {
+            if !alt.is_empty()
+                && let Some(v) = map.get(*alt)
+                    && (v.is_string() || v.is_array()) {
                         found = Some(v);
                         break;
                     }
-                }
-            }
         }
         node = match found.or_else(|| map.get("default")) {
             Some(v) => v,

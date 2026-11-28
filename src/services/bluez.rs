@@ -40,6 +40,8 @@ pub struct BtState {
 }
 
 type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type Update = Box<dyn FnOnce(&mut BtState) + Send>;
+type UpdateTx = std::sync::mpsc::Sender<Update>;
 
 fn s(props: &HashMap<String, OwnedValue>, k: &str) -> String {
     props.get(k).and_then(|v| String::try_from(v.try_clone().ok()?).ok()).unwrap_or_default()
@@ -95,8 +97,9 @@ fn snapshot(conn: &Connection) -> zbus::Result<(Vec<Controller>, Vec<Device>)> {
 }
 
 pub fn start(tx: Sender) {
-    let (state_tx, state_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce(&mut BtState) + Send>>();
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<Update>();
     let rf_tx = state_tx.clone();
+    let owner_tx = state_tx.clone();
     std::thread::Builder::new()
         .name("rfkill".into())
         .spawn(move || rfkill_loop(rf_tx))
@@ -107,6 +110,15 @@ pub fn start(tx: Sender) {
         .spawn(move || loop {
             if let Err(e) = bluez_loop(&dbus_tx) {
                 tracing::warn!(%e, "bluez monitor error");
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        })
+        .ok();
+    std::thread::Builder::new()
+        .name("bluez-owner".into())
+        .spawn(move || loop {
+            if let Err(e) = owner_loop(&owner_tx) {
+                tracing::warn!(%e, "bluez owner monitor error");
             }
             std::thread::sleep(Duration::from_secs(5));
         })
@@ -132,27 +144,53 @@ pub fn start(tx: Sender) {
         .ok();
 }
 
-fn bluez_loop(out: &std::sync::mpsc::Sender<Box<dyn FnOnce(&mut BtState) + Send>>) -> zbus::Result<()> {
+fn push(conn: &Connection, out: &UpdateTx) -> zbus::Result<()> {
+    let (c, d) = snapshot(conn)?;
+    let _ = out.send(Box::new(move |st: &mut BtState| {
+        st.controllers = c;
+        st.devices = d;
+    }));
+    Ok(())
+}
+
+fn bluez_loop(out: &UpdateTx) -> zbus::Result<()> {
     let conn = Connection::system()?;
     let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal).sender("org.bluez")?.build();
     let iter = MessageIterator::for_match_rule(rule, &conn, Some(64))?;
-    let push = |conn: &Connection| -> zbus::Result<()> {
-        let (c, d) = snapshot(conn)?;
-        let _ = out.send(Box::new(move |st: &mut BtState| {
-            st.controllers = c;
-            st.devices = d;
-        }));
-        Ok(())
-    };
-    push(&conn)?;
+    push(&conn, out)?;
     for msg in iter {
         let _ = msg?;
-        push(&conn)?;
+        push(&conn, out)?;
     }
     Ok(())
 }
 
-fn rfkill_loop(out: std::sync::mpsc::Sender<Box<dyn FnOnce(&mut BtState) + Send>>) {
+/// Clears the state when bluetoothd exits (it sends no signal then) and reloads it when
+/// bluetoothd comes back.
+fn owner_loop(out: &UpdateTx) -> zbus::Result<()> {
+    let conn = Connection::system()?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, "org.bluez")?
+        .build();
+    for msg in MessageIterator::for_match_rule(rule, &conn, Some(16))? {
+        let Ok((_, _, new)) = msg?.body().deserialize::<(String, String, String)>() else { continue };
+        if new.is_empty() {
+            let _ = out.send(Box::new(|st: &mut BtState| {
+                st.controllers.clear();
+                st.devices.clear();
+            }));
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = push(&conn, out);
+        }
+    }
+    Ok(())
+}
+
+fn rfkill_loop(out: UpdateTx) {
     let Ok(mut f) = std::fs::File::open("/dev/rfkill") else {
         tracing::info!("cannot open /dev/rfkill");
         return;

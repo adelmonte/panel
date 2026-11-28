@@ -1,12 +1,13 @@
 use std::any::Any;
+use std::sync::Arc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::base::{LabelBase, UserEvent};
 use super::{Cx, Module, Msg, PEv, Sender};
+use crate::exec::ChildSlot;
 use crate::format::{format, get_icon, Arg};
 use crate::markup::escape;
 use crate::ui::{NodeId, Ui};
@@ -26,7 +27,7 @@ pub struct Custom {
     base: LabelBase,
     tx: Sender,
     ctl: Option<mpsc::Sender<Ctl>>,
-    child: Arc<Mutex<Option<u32>>>,
+    child: Arc<ChildSlot>,
     output: Output,
     text: String,
     alt: String,
@@ -53,7 +54,7 @@ impl Custom {
             base,
             tx,
             ctl: None,
-            child: Arc::new(Mutex::new(None)),
+            child: Arc::default(),
             output: Output { exit_code: 0, out: String::new() },
             text: String::new(),
             alt: String::new(),
@@ -109,7 +110,7 @@ impl Custom {
                 std::thread::spawn(move || loop {
                     let mut can_update = true;
                     if let Some(cond) = &exec_if {
-                        let (code, _) = crate::exec::run(cond, Some(&output_name));
+                        let (code, _) = crate::exec::run(cond, Some(&output_name), &child);
                         if code != 0 {
                             can_update = false;
                             if !send(&tx, code, String::new()) {
@@ -119,7 +120,7 @@ impl Custom {
                     }
                     if can_update {
                         let (code, out) = match &exec {
-                            Some(cmd) => crate::exec::run(cmd, Some(&output_name)),
+                            Some(cmd) => crate::exec::run(cmd, Some(&output_name), &child),
                             None => (0, String::new()),
                         };
                         if !send(&tx, code, out) {
@@ -188,12 +189,15 @@ impl Custom {
         self.cfg().get("escape").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    fn has_exec(&self) -> bool {
+        self.cfg().get("exec").is_some_and(Value::is_string) || self.cfg().get("exec-if").is_some_and(Value::is_string)
+    }
+
     fn parse_raw(&mut self) {
         let esc = self.escape_on();
-        let mut lines = self.output.out.split('\n');
-        if self.output.out.ends_with('\n') {
-            // getline does not yield a trailing empty line.
-        }
+        let out = std::mem::take(&mut self.output.out);
+        // getline does not yield a trailing empty line.
+        let mut lines = out.strip_suffix('\n').unwrap_or(&out).split('\n');
         let fix = |s: &str| if esc { escape(s) } else { s.to_string() };
         if let Some(l0) = lines.next() {
             self.text = fix(l0);
@@ -203,9 +207,10 @@ impl Custom {
         if let Some(l1) = lines.next() {
             self.tooltip = fix(l1);
         }
-        if let Some(l2) = lines.next() {
+        if let Some(l2) = lines.next().filter(|l| !l.is_empty()) {
             self.classes.push(l2.to_string());
         }
+        self.output.out = out;
     }
 
     fn parse_json(&mut self) {
@@ -225,20 +230,18 @@ impl Custom {
         self.tooltip = fix(&as_str(parsed.get("tooltip")));
         match parsed.get("class") {
             Some(Value::String(s)) => self.classes.push(s.clone()),
-            Some(Value::Array(a)) => self.classes.extend(a.iter().map(|v| as_str(Some(v)))),
+            Some(Value::Array(a)) => self.classes.extend(a.iter().map(|v| as_str(Some(v))).filter(|c| !c.is_empty())),
             _ => {}
         }
         self.percentage = parsed.get("percentage").and_then(Value::as_f64).map(|p| p.round() as i64).unwrap_or(0);
     }
 
     fn update(&mut self, ui: &mut Ui) {
-        let c = &self.base.cfg;
-        let has_exec = c.get("exec").is_some_and(Value::is_string) || c.get("exec-if").is_some_and(Value::is_string);
-        if has_exec && (self.output.out.is_empty() || self.output.exit_code != 0) {
+        if self.has_exec() && (self.output.out.is_empty() || self.output.exit_code != 0) {
             self.base.set_visible(ui, false);
             return;
         }
-        if c.get("return-type").and_then(Value::as_str) == Some("json") {
+        if self.cfg().get("return-type").and_then(Value::as_str) == Some("json") {
             self.parse_json();
         } else {
             self.parse_raw();
@@ -282,7 +285,6 @@ impl Custom {
         classes.push("text-button".into());
         self.base.set_classes(ui, &classes);
         self.base.set_visible(ui, true);
-        ui.set_visible(self.base.label, !s.is_empty());
     }
 }
 
@@ -317,21 +319,17 @@ impl Module for Custom {
     }
 
     fn broadcast(&mut self, _ui: &mut Ui, msg: &Msg, _cx: &mut Cx) {
-        if let Msg::Signal(sig) = msg {
-            if let Some(n) = self.cfg().get("signal").and_then(Value::as_i64) {
-                if *sig == libc::SIGRTMIN() + n as i32 {
-                    self.wake();
-                }
-            }
+        if let Msg::Signal(sig) = msg
+            && self.base.matches_signal(*sig)
+        {
+            self.wake();
         }
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        if let Some(e) = self.base.handle_pointer(ui, ev, cx) {
-            if matches!(e, UserEvent::Click(_) | UserEvent::Scroll(_)) {
-                self.update_if_ready(ui);
-                self.handle_event();
-            }
+        if let Some(UserEvent::Click | UserEvent::Scroll) = self.base.handle_pointer(ui, ev, cx) {
+            self.update_if_ready(ui);
+            self.handle_event();
         }
     }
 
@@ -339,17 +337,14 @@ impl Module for Custom {
         if let Some(c) = self.ctl.take() {
             let _ = c.send(Ctl::Stop);
         }
-        if let Some(pid) = *self.child.lock().unwrap() {
-            crate::exec::kill_group(pid);
-        }
+        self.child.stop();
     }
 }
 
 impl Custom {
     /// dp.emit() after a user event re-runs update() with the current output.
     fn update_if_ready(&mut self, ui: &mut Ui) {
-        let has_exec = self.cfg().get("exec").is_some_and(Value::is_string) || self.cfg().get("exec-if").is_some_and(Value::is_string);
-        if !has_exec || !self.output.out.is_empty() {
+        if !self.has_exec() || !self.output.out.is_empty() {
             self.update(ui);
         }
     }

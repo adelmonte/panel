@@ -1,0 +1,87 @@
+// panel's built-in default config, used when ~/.config/panel/config.jsonc doesn't exist.
+// `panel --init` copies it (and style.css) there for you to edit; the bar reloads on save.
+// Every module and option is described in README.md. examples/config.jsonc is a fuller setup.
+{
+    "layer": "top",
+    "position": "top",
+    "height": 28,
+    "reload_style_on_change": true,
+    "modules-left": [
+        "niri/workspaces",
+        "niri/window-buttons"
+    ],
+    "modules-center": [],
+    "modules-right": [
+        "mpris",
+        "network",
+        "bluetooth",
+        "wireplumber",
+        "battery",
+        "clock"
+    ],
+
+    // Workspaces and taskbar need the niri compositor; on others they stay empty.
+    "niri/workspaces": {
+        "show_empty_workspace": false
+    },
+
+    "niri/window-buttons": {
+        "only_current_workspace": true,
+        "show_window_titles": true,
+        "title_fade": "right",
+        "icon_size": 18,
+        "max_button_width": 190,
+        "fill_available_width": true
+    },
+
+    // Now playing. Hidden unless something is playing or paused.
+    "mpris": {
+        "format": "♪ {}",
+        "max-length": 30
+    },
+
+    "network": {
+        "format-wifi": "{essid}",
+        "format-ethernet": "wired",
+        "format-disconnected": "offline",
+        "tooltip-format-wifi": "{essid} ({signalStrength}%)\n{ipaddr}/{cidr}",
+        "tooltip-format-ethernet": "{ifname}: {ipaddr}/{cidr}",
+        "interval": 5
+    },
+
+    "bluetooth": {
+        "format": "",
+        "format-connected": "bt {num_connections}",
+        "tooltip-format-connected": "{controller_alias}\n\n{device_enumerate}",
+        "tooltip-format-enumerate-connected": "{device_alias}"
+    },
+
+    // Scroll to change the volume, right click to mute.
+    "wireplumber": {
+        "format": "vol {volume}%",
+        "format-muted": "muted",
+        "scroll-step": 5,
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+    },
+
+    // Hidden on machines without a battery.
+    "battery": {
+        "format": "bat {capacity}%",
+        "states": {
+            "warning": 30,
+            "critical": 15
+        }
+    },
+
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "interval": 30
+    }
+
+    // Weather needs a free OpenWeatherMap API key:
+    // "weather": {
+    //     "location": "London,GB",
+    //     "units": "metric",
+    //     "api-key-file": "~/.config/panel/weather.key"
+    // }
+}

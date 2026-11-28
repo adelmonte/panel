@@ -126,17 +126,13 @@ impl Dir {
             DirKind::Scalable => {
                 if s < self.min * self.scale {
                     self.min * self.scale - s
-                } else if s > self.max * self.scale {
-                    s - self.max * self.scale
-                } else {
-                    0
-                }
+                } else { s.saturating_sub(self.max * self.scale) }
             }
             DirKind::Threshold => {
                 if s < (self.size.saturating_sub(self.threshold)) * self.scale {
-                    self.min * self.scale - s.min(self.min * self.scale)
+                    (self.min * self.scale).saturating_sub(s)
                 } else if s > (self.size + self.threshold) * self.scale {
-                    s - self.max * self.scale.min(s)
+                    s.saturating_sub(self.max * self.scale)
                 } else {
                     0
                 }
@@ -158,7 +154,6 @@ pub struct IconThemes {
 #[derive(Debug, Clone)]
 pub struct DesktopEntry {
     pub id: String,
-    pub path: PathBuf,
     pub name: String,
     pub icon: Option<String>,
     pub exec: Option<String>,
@@ -168,20 +163,16 @@ pub struct DesktopEntry {
     pub no_display: bool,
 }
 
-fn read_gtk_setting(key: &str) -> Option<String> {
+pub fn gtk_setting(key: &str) -> Option<String> {
     let path = crate::config::config_home().join("gtk-3.0/settings.ini");
     let src = std::fs::read_to_string(path).ok()?;
     parse_ini(&src).into_iter().find(|(s, k, _)| s == "Settings" && k == key).map(|(_, _, v)| v)
 }
 
-pub fn gtk_setting(key: &str) -> Option<String> {
-    read_gtk_setting(key)
-}
-
 impl IconThemes {
     pub fn new(theme_override: Option<&str>) -> IconThemes {
-        let primary = theme_override.map(str::to_string).or_else(|| read_gtk_setting("gtk-icon-theme-name")).unwrap_or_else(|| "hicolor".into());
-        let fallback = read_gtk_setting("gtk-fallback-icon-theme");
+        let primary = theme_override.map(str::to_string).or_else(|| gtk_setting("gtk-icon-theme-name")).unwrap_or_else(|| "hicolor".into());
+        let fallback = gtk_setting("gtk-fallback-icon-theme");
         let mut chain = Vec::new();
         let mut seen = Vec::new();
         let mut queue = vec![primary];
@@ -197,9 +188,7 @@ impl IconThemes {
             }
             seen.push(n.clone());
             if let Some(t) = load_theme(&n) {
-                for inh in &t.inherits {
-                    queue.insert(i, inh.clone());
-                }
+                queue.splice(i..i, t.inherits.iter().cloned());
                 chain.push(t);
             }
         }
@@ -246,8 +235,7 @@ impl IconThemes {
                                 return Some(p);
                             }
                             let dist = d.distance(size, 1);
-                            // Prefer scalable/larger icons when distances tie, like GTK.
-                            if best.as_ref().map_or(true, |(bd, _)| dist < *bd) {
+                            if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
                                 best = Some((dist, p));
                             }
                         }
@@ -260,7 +248,7 @@ impl IconThemes {
         }
         for base in icon_base_dirs() {
             for ext in EXTS {
-                let p = if base.ends_with("pixmaps") { base.join(format!("{name}.{ext}")) } else { base.join(format!("{name}.{ext}")) };
+                let p = base.join(format!("{name}.{ext}"));
                 if p.is_file() {
                     return Some(p);
                 }
@@ -319,34 +307,29 @@ impl IconThemes {
             ];
             for c in candidates {
                 let p = d.join(c);
-                if p.is_file() {
-                    if let Some(e) = parse_desktop(&p, String::new()) {
-                        if let Some(icon) = e.icon.as_deref() {
-                            if let Some(path) = self.lookup(icon, 512) {
+                if p.is_file()
+                    && let Some(e) = parse_desktop(&p, String::new())
+                        && let Some(icon) = e.icon.as_deref()
+                            && let Some(path) = self.lookup(icon, size) {
                                 found = Some(path);
                                 break 'outer;
                             }
-                        }
-                    }
-                }
             }
         }
         if found.is_none() {
             let ids = self.search(app_id);
             for id in ids {
                 let icon = self.desktop_entries().iter().find(|e| e.id == id).and_then(|e| e.icon.clone());
-                if let Some(icon) = icon {
-                    if let Some(path) = self.lookup(&icon, 512) {
+                if let Some(icon) = icon
+                    && let Some(path) = self.lookup(&icon, size) {
                         found = Some(path);
                         break;
                     }
-                }
             }
         }
         if found.is_none() {
-            found = self.lookup(app_id, 512);
+            found = self.lookup(app_id, size);
         }
-        let _ = size;
         self.desktop_cache.insert(app_id.to_string(), found.clone());
         found
     }
@@ -424,7 +407,6 @@ fn parse_desktop(path: &Path, id: String) -> Option<DesktopEntry> {
     }
     Some(DesktopEntry {
         id,
-        path: path.to_path_buf(),
         name: get("Name").unwrap_or_default(),
         icon: get("Icon"),
         exec: get("Exec"),

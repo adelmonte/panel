@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
@@ -75,7 +76,15 @@ impl Surf {
         Surf { width: 0, height: 0, scale: 1.0, int_scale: 1, frac, viewport, configured: false, frame_pending: false, dirty: true }
     }
 
-    fn destroy(&mut self) {
+    /// Buffer size in pixels; fractional-scale clients round, not ceil.
+    fn buffer_size(&self) -> (u32, u32) {
+        let px = |v: u32| (v as f32 * self.scale).round().max(1.0) as u32;
+        (px(self.width), px(self.height))
+    }
+}
+
+impl Drop for Surf {
+    fn drop(&mut self) {
         if let Some(f) = self.frac.take() {
             f.destroy();
         }
@@ -90,8 +99,8 @@ struct Bar {
     output: wl_output::WlOutput,
     output_name: String,
     cfg: Value,
-    layer: Option<LayerSurface>,
     surf: Option<Surf>,
+    layer: Option<LayerSurface>,
     ui: Ui,
     modules: Vec<Box<dyn Module>>,
     min_height: u32,
@@ -105,17 +114,16 @@ struct Bar {
 }
 
 struct PopupSurf {
+    surf: Surf,
     popup: Popup,
     ui: Ui,
-    bar: u64,
-    surf: Surf,
 }
 
 struct Tooltip {
     bar: u64,
     node: NodeId,
     text: String,
-    popup: Option<PopupSurf>,
+    popup: PopupSurf,
 }
 
 struct Menu {
@@ -176,7 +184,10 @@ pub struct App {
     menu: Option<Menu>,
     visible: bool,
     pub exit: bool,
-    watched: Vec<PathBuf>,
+    /// Files the watcher thread polls: (path, is the config).
+    watch_files: Arc<Mutex<Vec<(PathBuf, bool)>>>,
+    config_problems: Vec<String>,
+    style_problems: Vec<String>,
 }
 
 fn bar_configs(config: &Value) -> Vec<Value> {
@@ -216,16 +227,13 @@ fn output_matches(cfg: &Value, name: &str, desc: Option<&str>) -> bool {
     }
 }
 
-fn shadow_extents(style: &crate::css::style::Style) -> [f32; 4] {
-    let mut e = [0.0f32; 4];
-    for s in style.box_shadow.iter().filter(|s| !s.inset) {
-        let r = s.blur + s.spread;
-        e[0] = e[0].max(r - s.y);
-        e[1] = e[1].max(r + s.x);
-        e[2] = e[2].max(r + s.y);
-        e[3] = e[3].max(r - s.x);
-    }
-    e.map(|v| v.max(0.0).ceil())
+/// The bar's edge: only horizontal bars are supported.
+fn bar_on_bottom(cfg: &Value) -> bool {
+    cfg.get("position").and_then(Value::as_str) == Some("bottom")
+}
+
+fn exclusive(cfg: &Value) -> bool {
+    cfg.get("exclusive").and_then(Value::as_bool).unwrap_or(true)
 }
 
 impl App {
@@ -249,9 +257,10 @@ impl App {
         let app_globals = bind_globals(&globals, &qh)?;
         let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm: {e}"))?;
         let pool = SlotPool::new(1920 * 60 * 4, &shm).map_err(|e| e.to_string())?;
-        let config = crate::config::load_json(&opts.config_path).unwrap_or_else(|e| {
+        let (config, config_problems) = crate::config::load(&opts.config_path).unwrap_or_else(|e| {
             tracing::error!(e, "config");
-            Value::Object(Default::default())
+            let default = crate::config::parse_jsonc(crate::config::DEFAULT_CONFIG).expect("built-in config");
+            (default, vec![format!("{e} (using the built-in default config)")])
         });
         let theme = crate::theme::build(&opts.style_path);
 
@@ -279,7 +288,6 @@ impl App {
                 niri: Default::default(),
                 pulse: Default::default(),
                 bt: Default::default(),
-                pulse_cmd: None,
             },
             tx: tx.clone(),
             opts,
@@ -293,15 +301,19 @@ impl App {
             menu: None,
             visible: true,
             exit: false,
-            watched: theme.watched,
+            watch_files: Default::default(),
+            config_problems,
+            style_problems: theme.problems,
         };
+        app.report_problems();
+        app.set_watched(theme.watched);
 
         crate::services::niri::start(tx.clone());
         crate::services::pulse::start(tx.clone());
         crate::services::bluez::start(tx.clone());
         crate::services::notify::start(tx.clone());
         start_signals(tx.clone());
-        app.start_style_watcher();
+        app.start_file_watcher();
 
         while !app.exit {
             app.render_all();
@@ -315,20 +327,36 @@ impl App {
         Ok(())
     }
 
-    fn start_style_watcher(&self) {
+    /// Points the watcher at the config and, with `reload_style_on_change`, the style files.
+    fn set_watched(&self, style_files: Vec<PathBuf>) {
         let reload_style = self.config_for_any_bar("reload_style_on_change").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut files: Vec<(PathBuf, bool)> = vec![(self.opts.config_path.clone(), true)];
         if reload_style {
-            files.extend(self.watched.iter().map(|p| (p.clone(), false)));
+            files.extend(style_files.into_iter().map(|p| (p, false)));
         }
+        if let Ok(mut w) = self.watch_files.lock() {
+            *w = files;
+        }
+    }
+
+    fn start_file_watcher(&self) {
+        let shared = self.watch_files.clone();
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("file-watch".into())
             .spawn(move || {
                 let stamp = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                let current = || shared.lock().map(|f| f.clone()).unwrap_or_default();
+                let mut files = current();
                 let mut last: Vec<_> = files.iter().map(|(p, _)| stamp(p)).collect();
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
+                    let latest = current();
+                    if latest != files {
+                        files = latest;
+                        last = files.iter().map(|(p, _)| stamp(p)).collect();
+                        continue;
+                    }
                     let now: Vec<_> = files.iter().map(|(p, _)| stamp(p)).collect();
                     if now == last {
                         continue;
@@ -386,8 +414,8 @@ impl App {
             output,
             output_name,
             cfg: cfg.clone(),
-            layer: None,
             surf: None,
+            layer: None,
             ui,
             modules,
             min_height: height,
@@ -425,14 +453,8 @@ impl App {
         let surface = self.globals.compositor.create_surface(&qh);
         let namespace = cfg.get("namespace").and_then(Value::as_str).unwrap_or("panel").to_string();
         let ls = self.globals.layer_shell.create_layer_surface(&qh, surface, layer, Some(namespace), Some(&bar.output));
-        let position = cfg.get("position").and_then(Value::as_str).unwrap_or("top");
-        let anchor = match position {
-            "bottom" => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            "left" => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
-            "right" => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
-            _ => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-        };
-        ls.set_anchor(anchor);
+        let edge = if bar_on_bottom(cfg) { Anchor::BOTTOM } else { Anchor::TOP };
+        ls.set_anchor(edge | Anchor::LEFT | Anchor::RIGHT);
         let m = |k: &str| cfg.get(k).and_then(Value::as_i64).unwrap_or(0) as i32;
         let all = cfg.get("margin").and_then(Value::as_i64).map(|v| v as i32);
         let (mt, mr, mb, ml) = match all {
@@ -441,12 +463,8 @@ impl App {
         };
         ls.set_margin(mt, mr, mb, ml);
         ls.set_keyboard_interactivity(KeyboardInteractivity::None);
-        let now = Instant::now();
-        let h = (bar.ui.natural_height(&mut self.te, now).ceil() as u32).max(bar.min_height).max(1);
-        ls.set_size(0, h);
-        if cfg.get("exclusive").and_then(Value::as_bool).unwrap_or(true) {
-            ls.set_exclusive_zone(h as i32);
-        }
+        let h = Self::bar_height(&mut self.te, bar);
+        Self::apply_height(&ls, &bar.cfg, h);
         let mut surf = Surf::new(&self.globals, ls.wl_surface(), &qh);
         surf.height = h;
         ls.commit();
@@ -454,14 +472,33 @@ impl App {
         bar.surf = Some(surf);
     }
 
-    fn unmap_bar(&mut self, bi: usize) {
-        let bar = &mut self.bars[bi];
-        if let Some(mut s) = bar.surf.take() {
-            s.destroy();
+    fn bar_height(te: &mut TextEngine, bar: &mut Bar) -> u32 {
+        (bar.ui.natural_height(te, Instant::now()).ceil() as u32).max(bar.min_height).max(1)
+    }
+
+    fn apply_height(ls: &LayerSurface, cfg: &Value, h: u32) {
+        ls.set_size(0, h);
+        if exclusive(cfg) {
+            ls.set_exclusive_zone(h as i32);
         }
+    }
+
+    fn unmap_bar(&mut self, bi: usize) {
+        let id = self.bars[bi].id;
+        self.close_popups_for(id, true);
+        if self.bars[bi].pointer.is_some() {
+            self.bar_pointer_event(bi, PEv::Leave);
+        }
+        self.dnd_leave_bar(bi);
+        let bar = &mut self.bars[bi];
+        bar.surf = None;
         bar.layer = None;
         bar.pointer = None;
         bar.ui.set_pointer(None);
+        bar.hover_module = None;
+        bar.grab = None;
+        bar.buttons_down = 0;
+        bar.swallowed = 0;
     }
 
     fn remove_bars_for_output(&mut self, output: &wl_output::WlOutput) {
@@ -469,7 +506,7 @@ impl App {
         while i < self.bars.len() {
             if self.bars[i].output == *output {
                 let id = self.bars[i].id;
-                self.close_popups_for(id);
+                self.close_popups_for(id, false);
                 let mut bar = self.bars.remove(i);
                 for m in &mut bar.modules {
                     m.shutdown();
@@ -498,20 +535,32 @@ impl App {
         for o in &seen {
             self.remove_bars_for_output(o);
         }
-        self.config = crate::config::load_json(&self.opts.config_path).unwrap_or_else(|e| {
-            tracing::error!(e, "config");
-            self.config.clone()
-        });
+        match crate::config::load(&self.opts.config_path) {
+            Ok((config, problems)) => {
+                self.config = config;
+                self.config_problems = problems;
+            }
+            Err(e) => {
+                tracing::error!(e, "config");
+                self.config_problems = vec![format!("{e} (still using the previous config)")];
+            }
+        }
         self.reload_style();
         for o in self.output_state.outputs().collect::<Vec<_>>() {
             self.create_bars_for_output(o);
         }
     }
 
+    fn report_problems(&self) {
+        crate::diag::show(self.config_problems.iter().chain(&self.style_problems).cloned().collect());
+    }
+
     fn reload_style(&mut self) {
         let theme = crate::theme::build(&self.opts.style_path);
         self.engine = Rc::new(theme.engine);
-        self.watched = theme.watched;
+        self.style_problems = theme.problems;
+        self.report_problems();
+        self.set_watched(theme.watched);
         for b in &mut self.bars {
             b.ui.set_engine(self.engine.clone());
             if let Some(s) = &mut b.surf {
@@ -519,24 +568,25 @@ impl App {
             }
         }
         self.te = TextEngine::new();
-        let ids: Vec<u64> = self.bars.iter().map(|b| b.id).collect();
-        for id in ids {
-            self.update_bar_height(id);
+        for bi in 0..self.bars.len() {
+            self.update_bar_height(bi);
         }
     }
 
-    fn update_bar_height(&mut self, id: u64) {
-        let Some(bi) = self.bar_index(id) else { return };
+    fn update_bar_height(&mut self, bi: usize) {
         let bar = &mut self.bars[bi];
+        if bar.layer.is_none() || bar.surf.is_none() {
+            return;
+        }
+        let h = Self::bar_height(&mut self.te, bar);
         let (Some(ls), Some(surf)) = (&bar.layer, &mut bar.surf) else { return };
-        let h = (bar.ui.natural_height(&mut self.te, Instant::now()).ceil() as u32).max(bar.min_height).max(1);
         if h != surf.height {
             surf.height = h;
-            ls.set_size(0, h);
-            if bar.cfg.get("exclusive").and_then(Value::as_bool).unwrap_or(true) {
-                ls.set_exclusive_zone(h as i32);
-            }
+            surf.dirty = true;
+            Self::apply_height(ls, &bar.cfg, h);
             ls.commit();
+            bar.ui.height = h as f32;
+            bar.ui.relayout();
         }
     }
 
@@ -644,7 +694,6 @@ impl App {
                         self.hide_tooltip();
                     }
                 }
-                Request::Redraw => {}
             }
         }
     }
@@ -670,10 +719,10 @@ impl App {
     fn fire_timer(&mut self, key: TimerKey) {
         match key {
             TimerKey::Module { bar, module, token } => {
-                if let Some(bi) = self.bar_index(bar) {
-                    if module < self.bars[bi].modules.len() {
-                        self.with_module(bi, module, |m, ui, cx| m.timer(ui, token, cx));
-                    }
+                if let Some(bi) = self.bar_index(bar)
+                    && module < self.bars[bi].modules.len()
+                {
+                    self.with_module(bi, module, |m, ui, cx| m.timer(ui, token, cx));
                 }
             }
             TimerKey::Tooltip => {
@@ -690,24 +739,25 @@ impl App {
 
     fn render_all(&mut self) {
         for bi in 0..self.bars.len() {
+            let bar = &mut self.bars[bi];
+            let Some(surf) = &mut bar.surf else { continue };
+            surf.dirty |= bar.ui.needs_redraw;
+            if !surf.dirty {
+                continue;
+            }
             self.layout_bar(bi);
-            let id = self.bars[bi].id;
-            self.update_bar_height(id);
+            self.update_bar_height(bi);
             self.render_bar(bi);
         }
         if let Some(t) = &self.tooltip {
             let bar = t.bar;
             self.refresh_tooltip_text(bar);
         }
-        if let Some(mut t) = self.tooltip.take() {
-            if let Some(p) = &mut t.popup {
-                render_popup(p, &mut self.te, &mut self.pool, &self.qh);
-            }
-            self.tooltip = Some(t);
+        if let Some(t) = &mut self.tooltip {
+            render_popup(&mut t.popup, &mut self.te, &mut self.pool, &self.qh);
         }
-        if let Some(mut m) = self.menu.take() {
+        if let Some(m) = &mut self.menu {
             render_popup(&mut m.popup, &mut self.te, &mut self.pool, &self.qh);
-            self.menu = Some(m);
         }
     }
 
@@ -742,29 +792,23 @@ impl App {
     fn render_bar(&mut self, bi: usize) {
         let bar = &mut self.bars[bi];
         let (Some(ls), Some(surf)) = (&bar.layer, &mut bar.surf) else { return };
-        if !surf.configured || surf.frame_pending || !surf.dirty {
-            return;
-        }
-        let now = Instant::now();
-        let pw = (surf.width as f32 * surf.scale).ceil().max(1.0) as u32;
-        let ph = (surf.height as f32 * surf.scale).ceil().max(1.0) as u32;
-        let Some(mut pm) = Pixmap::new(pw, ph) else { return };
-        bar.ui.paint(&mut pm, &mut self.te, now);
-        let animating = bar.ui.animating(now);
-        present(ls.wl_surface(), surf, &pm, &mut self.pool, &self.qh);
-        surf.dirty = animating;
+        render_surface(ls.wl_surface(), surf, &mut bar.ui, &mut self.te, &mut self.pool, &self.qh);
     }
 
     // ------------------------------------------------------------ tooltip
 
     fn hide_tooltip(&mut self) {
-        if let Some(mut t) = self.tooltip.take() {
-            if let Some(mut p) = t.popup.take() {
-                p.surf.destroy();
-            }
+        if self.tooltip.take().is_some() {
             self.tooltip_browse = true;
             self.add_timer(TimerKey::BrowseEnd, Duration::from_millis(500));
         }
+    }
+
+    /// Hides the tooltip and drops a pending one.
+    fn cancel_tooltip(&mut self) {
+        self.cancel_timer(TimerKey::Tooltip);
+        self.tooltip_pending = false;
+        self.hide_tooltip();
     }
 
     /// Shows, moves or hides the tooltip for whatever is under the pointer on `bar`.
@@ -807,61 +851,41 @@ impl App {
     fn show_tooltip(&mut self, bi: usize, node: NodeId, text: String, pointer: (f32, f32)) {
         let bar_id = self.bars[bi].id;
         let Some(ls) = self.bars[bi].layer.clone() else { return };
-        let mut ui = Ui::new(self.engine.clone(), "tooltip");
-        let root = ui.root;
-        ui.add_class(root, "background");
-        ui.add_class(root, "csd");
-        let bx = ui.add_box(root, "box", false);
-        ui.add_label(bx, &text, true);
-        let (pw, ph) = self.popup_size(&mut ui);
-        let pos = XdgPositioner::new(&self.globals.xdg_shell).ok();
-        let Some(pos) = pos else { return };
+        let mut ui = tooltip_ui(self.engine.clone(), &text);
+        let (pw, ph) = popup_size(&mut ui, &mut self.te);
+        let Ok(pos) = XdgPositioner::new(&self.globals.xdg_shell) else { return };
         let cursor = crate::icons::gtk_setting("gtk-cursor-theme-size").and_then(|s| s.parse::<i32>().ok()).unwrap_or(24);
         pos.set_size(pw as i32, ph as i32);
         pos.set_anchor_rect(pointer.0 as i32 - 4, pointer.1 as i32 - 4, cursor, cursor);
         pos.set_anchor(xdg_positioner::Anchor::Bottom);
         pos.set_gravity(xdg_positioner::Gravity::Bottom);
         pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::FlipY | xdg_positioner::ConstraintAdjustment::SlideX);
-        let Some(p) = self.make_popup(&pos, &ls, &mut ui, pw, ph, bar_id) else { return };
+        let Some(p) = self.make_popup(&pos, &ls, ui, pw, ph, bi) else { return };
         p.popup.wl_surface().commit();
-        self.tooltip = Some(Tooltip { bar: bar_id, node, text, popup: Some(p) });
+        self.tooltip = Some(Tooltip { bar: bar_id, node, text, popup: p });
     }
 
-    fn popup_size(&mut self, ui: &mut Ui) -> (u32, u32) {
-        let now = Instant::now();
-        let (w, h) = ui.natural_size(&mut self.te, now);
-        // Like GTK, a node's margin is the room its shadow draws into; only the overflow needs extra inset.
-        let mut inset = [0.0f32; 4];
-        let root = ui.root;
-        let decorations = ui.node(root).children.iter().copied().filter(|&c| ui.node(c).tag == "decoration");
-        for n in std::iter::once(root).chain(decorations.collect::<Vec<_>>()) {
-            let style = &ui.node(n).style;
-            let e = shadow_extents(style);
-            for i in 0..4 {
-                inset[i] = inset[i].max(e[i] - style.margin[i]);
-            }
-        }
-        ui.root_inset = inset;
-        ((w + inset[1] + inset[3]).ceil().max(1.0) as u32, (h + inset[0] + inset[2]).ceil().max(1.0) as u32)
-    }
-
-    fn make_popup(&mut self, pos: &XdgPositioner, parent: &LayerSurface, ui: &mut Ui, w: u32, h: u32, bar: u64) -> Option<PopupSurf> {
+    fn make_popup(&mut self, pos: &XdgPositioner, parent: &LayerSurface, ui: Ui, w: u32, h: u32, bi: usize) -> Option<PopupSurf> {
         let surface = self.globals.compositor.create_surface(&self.qh);
         let popup = Popup::from_surface(None, pos, &self.qh, surface, &self.globals.xdg_shell).ok()?;
         parent.get_popup(popup.xdg_popup());
         let mut surf = Surf::new(&self.globals, popup.wl_surface(), &self.qh);
         surf.width = w;
         surf.height = h;
-        let ui = std::mem::replace(ui, Ui::new(self.engine.clone(), "window"));
-        Some(PopupSurf { popup, ui, bar, surf })
+        // Start at the bar's scale so the first frame is not blurry.
+        if let Some(bs) = &self.bars[bi].surf {
+            surf.scale = bs.scale;
+            surf.int_scale = bs.int_scale;
+        }
+        Some(PopupSurf { surf, popup, ui })
     }
 
-    fn close_popups_for(&mut self, bar: u64) {
+    fn close_popups_for(&mut self, bar: u64, notify: bool) {
         if self.tooltip.as_ref().is_some_and(|t| t.bar == bar) {
-            self.hide_tooltip();
+            self.cancel_tooltip();
         }
         if self.menu.as_ref().is_some_and(|m| m.bar == bar) {
-            self.close_menu(false);
+            self.close_menu(notify);
         }
     }
 
@@ -880,25 +904,17 @@ impl App {
         self.close_menu(true);
         self.hide_tooltip();
         let Some(bi) = self.bar_index(bar_id) else { return };
-        let Some(ls) = self.bars[bi].layer.clone() else { return };
-        let Some(pointer) = self.bars[bi].pointer else { return };
-        let mut ui = Ui::new(self.engine.clone(), "window");
-        let root = ui.root;
-        for c in ["background", "csd", "popup"] {
-            ui.add_class(root, c);
+        if !self.try_open_menu(bi, module, &items, serial) && module < self.bars[bi].modules.len() {
+            self.with_module(bi, module, |md, ui, cx| md.menu_closed(ui, cx));
         }
-        let deco = ui.add_box(root, "decoration", false);
-        let menu = ui.add_box(deco, "menu", true);
-        let mut nodes = Vec::new();
-        for it in &items {
-            let mi = ui.add_box(menu, "menuitem", false);
-            let l = ui.add_label(mi, &it.label, false);
-            if let Some(ld) = ui.label_mut(l) {
-                ld.xalign = 0.0;
-            }
-            nodes.push((mi, it.id));
-        }
-        let (pw, ph) = self.popup_size(&mut ui);
+    }
+
+    fn try_open_menu(&mut self, bi: usize, module: usize, items: &[MenuItem], serial: u32) -> bool {
+        let Some(ls) = self.bars[bi].layer.clone() else { return false };
+        let Some(pointer) = self.bars[bi].pointer else { return false };
+        let labels: Vec<&str> = items.iter().map(|it| it.label.as_str()).collect();
+        let (mut ui, deco, nodes) = menu_ui(self.engine.clone(), &labels);
+        let (pw, ph) = popup_size(&mut ui, &mut self.te);
         ui.width = pw as f32;
         ui.height = ph as f32;
         ui.layout(&mut self.te, Instant::now());
@@ -908,12 +924,11 @@ impl App {
         let (left, top) = ((d.x + m[3]).round() as i32, (d.y + m[0]).round() as i32);
         let bottom = (ph as f32 - (d.y + d.h - m[2])).round() as i32;
         let bar_h = self.bars[bi].surf.as_ref().map_or(0, |s| s.height) as i32;
-        let on_bottom = self.bars[bi].cfg.get("position").and_then(Value::as_str) == Some("bottom");
-        let Ok(pos) = XdgPositioner::new(&self.globals.xdg_shell) else { return };
+        let Ok(pos) = XdgPositioner::new(&self.globals.xdg_shell) else { return false };
         pos.set_size(pw as i32, ph as i32);
         // Attach the frame to the bar's inner edge at the pointer's x.
         pos.set_anchor_rect(pointer.0 as i32, 0, 1, bar_h.max(1));
-        if on_bottom {
+        if bar_on_bottom(&self.bars[bi].cfg) {
             pos.set_anchor(xdg_positioner::Anchor::TopLeft);
             pos.set_gravity(xdg_positioner::Gravity::TopRight);
             pos.set_offset(-left, bottom);
@@ -923,28 +938,27 @@ impl App {
             pos.set_offset(-left, -top);
         }
         pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX | xdg_positioner::ConstraintAdjustment::SlideY);
+        let Some(p) = self.make_popup(&pos, &ls, ui, pw, ph, bi) else { return false };
         ls.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
         ls.commit();
-        let Some(p) = self.make_popup(&pos, &ls, &mut ui, pw, ph, bar_id) else { return };
         if let Some(seat) = &self.seat {
             p.popup.xdg_popup().grab(seat, serial);
         }
         p.popup.wl_surface().commit();
-        self.menu = Some(Menu { bar: bar_id, module, items: nodes, selected: None, armed: false, pointer: None, popup: p });
+        let items = nodes.into_iter().zip(items.iter().map(|it| it.id)).collect();
+        self.menu = Some(Menu { bar: self.bars[bi].id, module, items, selected: None, armed: false, pointer: None, popup: p });
+        true
     }
 
     fn close_menu(&mut self, notify: bool) {
-        let Some(mut m) = self.menu.take() else { return };
-        m.popup.surf.destroy();
-        m.popup.popup.xdg_popup().destroy();
-        if let Some(bi) = self.bar_index(m.bar) {
-            if let Some(ls) = &self.bars[bi].layer {
-                ls.set_keyboard_interactivity(KeyboardInteractivity::None);
-                ls.commit();
-            }
-            if notify && m.module < self.bars[bi].modules.len() {
-                self.with_module(bi, m.module, |md, ui, cx| md.menu_closed(ui, cx));
-            }
+        let Some(m) = self.menu.take() else { return };
+        let Some(bi) = self.bar_index(m.bar) else { return };
+        if let Some(ls) = &self.bars[bi].layer {
+            ls.set_keyboard_interactivity(KeyboardInteractivity::None);
+            ls.commit();
+        }
+        if notify && m.module < self.bars[bi].modules.len() {
+            self.with_module(bi, m.module, |md, ui, cx| md.menu_closed(ui, cx));
         }
     }
 
@@ -953,13 +967,13 @@ impl App {
         let Some(&(_, id)) = m.items.get(idx) else { return };
         let (bar, module) = (m.bar, m.module);
         self.close_menu(false);
-        if let Some(bi) = self.bar_index(bar) {
-            if module < self.bars[bi].modules.len() {
-                self.with_module(bi, module, |md, ui, cx| {
-                    md.menu_activate(ui, id, cx);
-                    md.menu_closed(ui, cx);
-                });
-            }
+        if let Some(bi) = self.bar_index(bar)
+            && module < self.bars[bi].modules.len()
+        {
+            self.with_module(bi, module, |md, ui, cx| {
+                md.menu_activate(ui, id, cx);
+                md.menu_closed(ui, cx);
+            });
         }
     }
 
@@ -977,10 +991,9 @@ impl App {
         let (x, y) = (ev.position.0 as f32, ev.position.1 as f32);
         match ev.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                if m.pointer.is_some_and(|p| (p.0 - x).abs() + (p.1 - y).abs() > 0.5) || matches!(ev.kind, PointerEventKind::Enter { .. }) {
-                    if m.pointer.is_some() {
-                        m.armed = true;
-                    }
+                // Only a real move arms release-to-activate, so the release of the opening click is ignored.
+                if m.pointer.is_some_and(|p| (p.0 - x).abs() + (p.1 - y).abs() > 0.5) {
+                    m.armed = true;
                 }
                 m.pointer = Some((x, y));
                 let hit = m.popup.ui.hit(x, y);
@@ -996,10 +1009,10 @@ impl App {
             }
             PointerEventKind::Press { .. } => m.armed = true,
             PointerEventKind::Release { .. } => {
-                if m.armed {
-                    if let Some(i) = m.selected {
-                        self.activate_menu_item(i);
-                    }
+                if m.armed
+                    && let Some(i) = m.selected
+                {
+                    self.activate_menu_item(i);
                 }
             }
             _ => {}
@@ -1018,16 +1031,23 @@ impl App {
         }
     }
 
-    fn bar_pointer_event(&mut self, bi: usize, ev: PEv) {
-        let (x, y) = self.bars[bi].pointer.unwrap_or((-1.0, -1.0));
+    /// The hit node and the index of the module that owns it.
+    fn module_at(&self, bi: usize, x: f32, y: f32) -> (Option<NodeId>, Option<usize>) {
         let bar = &self.bars[bi];
         let hit = bar.ui.hit(x, y);
-        let under = hit.and_then(|h| bar.ui.find_owner(h)).map(|(_, o)| o as usize - 1).filter(|m| *m < bar.modules.len());
+        let module = hit.and_then(|h| bar.ui.find_owner(h)).map(|(_, o)| o as usize - 1).filter(|m| *m < bar.modules.len());
+        (hit, module)
+    }
+
+    fn bar_pointer_event(&mut self, bi: usize, ev: PEv) {
+        let (x, y) = self.bars[bi].pointer.unwrap_or((-1.0, -1.0));
+        let (hit, under) = self.module_at(bi, x, y);
+        let bar = &self.bars[bi];
         if matches!(ev, PEv::Motion { .. } | PEv::Leave) && under != bar.hover_module {
-            if let Some(old) = bar.hover_module {
-                if Some(old) != bar.grab {
-                    self.with_module(bi, old, |m, ui, cx| m.pointer(ui, None, &PEv::Leave, cx));
-                }
+            if let Some(old) = bar.hover_module
+                && Some(old) != bar.grab
+            {
+                self.with_module(bi, old, |m, ui, cx| m.pointer(ui, None, &PEv::Leave, cx));
             }
             self.bars[bi].hover_module = under;
         }
@@ -1055,19 +1075,9 @@ impl App {
         if let Some(bi) = self.bar_for_surface(s) {
             return self.bars[bi].surf.as_mut();
         }
-        if let Some(m) = &mut self.menu {
-            if m.popup.popup.wl_surface() == s {
-                return Some(&mut m.popup.surf);
-            }
-        }
-        if let Some(t) = &mut self.tooltip {
-            if let Some(p) = &mut t.popup {
-                if p.popup.wl_surface() == s {
-                    return Some(&mut p.surf);
-                }
-            }
-        }
-        None
+        let menu = self.menu.as_mut().map(|m| &mut m.popup);
+        let tooltip = self.tooltip.as_mut().map(|t| &mut t.popup);
+        menu.into_iter().chain(tooltip).find(|p| p.popup.wl_surface() == s).map(|p| &mut p.surf)
     }
 }
 
@@ -1082,8 +1092,15 @@ pub fn build_bar_tree(engine: Rc<Engine>, cfg: &Value, output_name: &str, tx: &S
     if let Some(n) = cfg.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
         ui.add_class(root, n);
     }
-    let position = cfg.get("position").and_then(Value::as_str).unwrap_or("top").to_string();
-    ui.add_class(root, &position);
+    let position = match cfg.get("position").and_then(Value::as_str) {
+        None | Some("top") => "top",
+        Some("bottom") => "bottom",
+        Some(other) => {
+            tracing::warn!(position = other, "only top and bottom bars are supported, using top");
+            "top"
+        }
+    };
+    ui.add_class(root, position);
     let height = cfg.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
     ui.set_size_request(root, -1.0, height as f32);
     let spacing = cfg.get("spacing").and_then(Value::as_f64).unwrap_or(0.0) as f32;
@@ -1114,6 +1131,69 @@ pub fn build_bar_tree(engine: Rc<Engine>, cfg: &Value, output_name: &str, tx: &S
     (ui, modules_out, placements, height)
 }
 
+pub fn tooltip_ui(engine: Rc<Engine>, text: &str) -> Ui {
+    let mut ui = Ui::new(engine, "tooltip");
+    let root = ui.root;
+    ui.add_class(root, "background");
+    ui.add_class(root, "csd");
+    let bx = ui.add_box(root, "box", false);
+    ui.add_label(bx, text, true);
+    ui
+}
+
+/// Builds `window.popup > decoration > menu > menuitem*`; returns the tree, the decoration and the items.
+pub fn menu_ui(engine: Rc<Engine>, labels: &[&str]) -> (Ui, NodeId, Vec<NodeId>) {
+    let mut ui = Ui::new(engine, "window");
+    let root = ui.root;
+    for c in ["background", "csd", "popup"] {
+        ui.add_class(root, c);
+    }
+    let deco = ui.add_box(root, "decoration", false);
+    let menu = ui.add_box(deco, "menu", true);
+    let mut items = Vec::new();
+    for label in labels {
+        let mi = ui.add_box(menu, "menuitem", false);
+        let l = ui.add_label(mi, label, false);
+        if let Some(ld) = ui.label_mut(l) {
+            ld.xalign = 0.0;
+        }
+        items.push(mi);
+    }
+    (ui, deco, items)
+}
+
+/// Sets the popup's shadow inset and returns its surface size.
+pub fn popup_size(ui: &mut Ui, te: &mut TextEngine) -> (u32, u32) {
+    let (w, h) = ui.natural_size(te, Instant::now());
+    // Like GTK, a node's margin is the room its shadow draws into; only the overflow needs extra inset.
+    let mut inset = [0.0f32; 4];
+    let root = ui.root;
+    let decorations: Vec<NodeId> = ui.node(root).children.iter().copied().filter(|&c| ui.node(c).tag == "decoration").collect();
+    for n in std::iter::once(root).chain(decorations) {
+        let style = &ui.node(n).style;
+        let e = crate::ui::shadow_extents(style);
+        for (i, v) in inset.iter_mut().enumerate() {
+            *v = v.max(e[i] - style.margin[i]);
+        }
+    }
+    ui.root_inset = inset;
+    ((w + inset[1] + inset[3]).ceil().max(1.0) as u32, (h + inset[0] + inset[2]).ceil().max(1.0) as u32)
+}
+
+fn render_surface(surface: &wl_surface::WlSurface, surf: &mut Surf, ui: &mut Ui, te: &mut TextEngine, pool: &mut SlotPool, qh: &QueueHandle<App>) {
+    surf.dirty |= ui.needs_redraw;
+    if !surf.configured || surf.frame_pending || !surf.dirty {
+        return;
+    }
+    let now = Instant::now();
+    let (pw, ph) = surf.buffer_size();
+    let Some(mut pm) = Pixmap::new(pw, ph) else { return };
+    ui.paint(&mut pm, te, now);
+    let animating = ui.animating(now);
+    present(surface, surf, &pm, pool, qh);
+    surf.dirty = animating;
+}
+
 fn present(surface: &wl_surface::WlSurface, surf: &mut Surf, pm: &Pixmap, pool: &mut SlotPool, qh: &QueueHandle<App>) {
     let (pw, ph) = (pm.width(), pm.height());
     let Ok((buffer, canvas)) = pool.create_buffer(pw as i32, ph as i32, pw as i32 * 4, wl_shm::Format::Argb8888) else { return };
@@ -1140,24 +1220,17 @@ fn present(surface: &wl_surface::WlSurface, surf: &mut Surf, pm: &Pixmap, pool: 
 }
 
 fn render_popup(p: &mut PopupSurf, te: &mut TextEngine, pool: &mut SlotPool, qh: &QueueHandle<App>) {
-    let s = &mut p.surf;
-    if !s.configured || s.frame_pending || !s.dirty {
-        return;
+    let s = &p.surf;
+    if p.ui.width != s.width as f32 || p.ui.height != s.height as f32 {
+        p.ui.width = s.width as f32;
+        p.ui.height = s.height as f32;
+        p.ui.relayout();
     }
-    let now = Instant::now();
-    p.ui.width = s.width as f32;
-    p.ui.height = s.height as f32;
     if p.ui.scale != s.scale {
         p.ui.scale = s.scale;
         p.ui.invalidate();
     }
-    let pw = (s.width as f32 * s.scale).ceil().max(1.0) as u32;
-    let ph = (s.height as f32 * s.scale).ceil().max(1.0) as u32;
-    let Some(mut pm) = Pixmap::new(pw, ph) else { return };
-    p.ui.paint(&mut pm, te, now);
-    let animating = p.ui.animating(now);
-    present(p.popup.wl_surface(), s, &pm, pool, qh);
-    s.dirty = animating;
+    render_surface(p.popup.wl_surface(), &mut p.surf, &mut p.ui, te, pool, qh);
 }
 
 fn bind_globals(globals: &GlobalList, qh: &QueueHandle<App>) -> Result<AppGlobals, String> {
@@ -1275,12 +1348,8 @@ impl PopupHandler for App {
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
         if self.menu.as_ref().is_some_and(|m| m.popup.popup.wl_surface() == popup.wl_surface()) {
             self.close_menu(true);
-        } else if self.tooltip.as_ref().and_then(|t| t.popup.as_ref()).is_some_and(|p| p.popup.wl_surface() == popup.wl_surface()) {
-            if let Some(t) = &mut self.tooltip {
-                if let Some(mut p) = t.popup.take() {
-                    p.surf.destroy();
-                }
-            }
+        } else if self.tooltip.as_ref().is_some_and(|t| t.popup.popup.wl_surface() == popup.wl_surface()) {
+            self.hide_tooltip();
         }
     }
 }
@@ -1296,11 +1365,12 @@ impl SeatHandler for App {
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
         self.adopt_seat(qh, seat.clone());
-        if cap == Capability::Pointer && self.pointer.is_none() {
-            if let Ok(p) = self.seat_state.get_pointer(qh, &seat) {
-                self.cursor_device = self.cursor_shape.as_ref().map(|c| c.get_shape_device(&p, qh));
-                self.pointer = Some(p);
-            }
+        if cap == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(p) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.cursor_device = self.cursor_shape.as_ref().map(|c| c.get_shape_device(&p, qh));
+            self.pointer = Some(p);
         }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
@@ -1316,10 +1386,10 @@ impl SeatHandler for App {
                 p.release();
             }
         }
-        if cap == Capability::Keyboard {
-            if let Some(k) = self.keyboard.take() {
-                k.release();
-            }
+        if cap == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
         }
     }
 
@@ -1372,21 +1442,15 @@ impl PointerHandler for App {
                     bar.buttons_down = 0;
                     bar.swallowed = 0;
                     bar.hover_module = None;
-                    self.cancel_timer(TimerKey::Tooltip);
-                    self.tooltip_pending = false;
-                    self.hide_tooltip();
+                    self.cancel_tooltip();
                 }
                 PointerEventKind::Press { button, serial, .. } => {
-                    self.hide_tooltip();
-                    self.cancel_timer(TimerKey::Tooltip);
-                    self.tooltip_pending = false;
-                    let bar = &mut self.bars[bi];
-                    bar.pointer = Some((x, y));
-                    if bar.grab.is_none() {
-                        let hit = bar.ui.hit(x, y);
-                        bar.grab = hit.and_then(|h| bar.ui.find_owner(h)).map(|(_, o)| o as usize - 1).filter(|m| *m < bar.modules.len());
+                    self.cancel_tooltip();
+                    self.bars[bi].pointer = Some((x, y));
+                    if self.bars[bi].grab.is_none() {
+                        self.bars[bi].grab = self.module_at(bi, x, y).1;
                     }
-                    bar.buttons_down += 1;
+                    self.bars[bi].buttons_down += 1;
                     self.bar_pointer_event(bi, PEv::Press { button: Button::from_linux(button), x, y, serial });
                 }
                 PointerEventKind::Release { .. } if self.bars[bi].swallowed > 0 => self.bars[bi].swallowed -= 1,
@@ -1460,16 +1524,14 @@ impl App {
                 if let Some(p) = prev.filter(|p| *p != bi) {
                     self.dnd_leave_bar(p);
                 }
-                let bar = &self.bars[bi];
-                let hit = bar.ui.hit(x, y);
-                let under = hit.and_then(|h| bar.ui.find_owner(h)).map(|(_, o)| o as usize - 1).filter(|m| *m < bar.modules.len());
-                if bar.dnd_module != under {
+                let (hit, under) = self.module_at(bi, x, y);
+                if self.bars[bi].dnd_module != under {
                     self.dnd_leave_bar(bi);
                 }
                 self.bars[bi].dnd_module = under;
                 self.bars[bi].dnd_pos = Some((x, y));
                 if let Some(m) = under {
-                    self.with_module(bi, m, |md, ui, cx| md.pointer(ui, hit, &PEv::DndMotion { x, y }, cx));
+                    self.with_module(bi, m, |md, ui, cx| md.pointer(ui, hit, &PEv::DndMotion, cx));
                 }
             }
             _ => {
@@ -1550,11 +1612,11 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
-            if let Some(s) = app.surf_for(surface) {
-                s.scale = scale as f32 / 120.0;
-                s.dirty = true;
-            }
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev
+            && let Some(s) = app.surf_for(surface)
+        {
+            s.scale = scale as f32 / 120.0;
+            s.dirty = true;
         }
     }
 }

@@ -117,7 +117,10 @@ impl Module for Launcher {
     }
 
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
-        self.base.handle_pointer(ui, ev, cx);
+        if self.base.handle_pointer(ui, ev, cx).is_some() {
+            let fmt = self.base.format.clone();
+            self.base.set_markup(ui, &fmt);
+        }
     }
 
     fn shutdown(&mut self) {

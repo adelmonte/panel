@@ -74,7 +74,7 @@ struct Btn {
 }
 
 struct Drag {
-    btn: usize,
+    ws: u64,
     start: (f32, f32),
     start_index: usize,
     active: bool,
@@ -109,14 +109,12 @@ impl Workspaces {
         let mut counts = HashMap::new();
         for w in cx.shared.niri.windows.values() {
             let ignored = self.cfg.ignore_rules.iter().any(|r| {
-                let a = r.app_id.as_ref().map_or(true, |id| w.app_id.as_deref() == Some(id.as_str()));
-                let t = r.title.as_ref().map_or(true, |t| w.title.as_deref() == Some(t.as_str()));
+                let a = r.app_id.as_deref().is_none_or(|id| w.app_id.as_deref() == Some(id));
+                let t = r.title.as_deref().is_none_or(|t| w.title.as_deref() == Some(t));
                 a && t
             });
-            if !ignored {
-                if let Some(ws) = w.workspace_id {
-                    *counts.entry(ws).or_insert(0) += 1;
-                }
+            if !ignored && let Some(ws) = w.workspace_id {
+                *counts.entry(ws).or_insert(0) += 1;
             }
         }
         counts
@@ -163,9 +161,12 @@ impl Workspaces {
 
         let need_rebuild = self.buttons.len() != ours.len() || self.buttons.iter().zip(&ours).any(|(b, w)| b.ws_id != w.id);
         if need_rebuild {
+            self.set_dnd_target(ui, None, cx);
             ui.clear_children(self.container);
             self.buttons.clear();
-            self.dnd_target = None;
+            if self.press.as_ref().is_some_and(|d| !ours.iter().any(|w| w.id == d.ws)) {
+                self.press = None;
+            }
             let owner = cx.module as u32 + 1;
             for w in &ours {
                 let node = ui.add_box(self.container, "button", false);
@@ -176,7 +177,7 @@ impl Workspaces {
                 if let Some(l) = ui.label_mut(label) {
                     l.xalign = 0.5;
                 }
-                ui.node_mut(label).halign = crate::ui::Align::Center;
+                ui.node_mut(label).valign = crate::ui::Align::Center;
                 self.buttons.push(Btn { node, label, ws_id: w.id });
             }
         }
@@ -219,32 +220,15 @@ impl Workspaces {
     fn format_icon(&self, w: &Workspace, value: &str) -> String {
         let Some(icons) = &self.cfg.format_icons else { return value.to_string() };
         let get = |k: &str| icons.get(k).and_then(Value::as_str).map(str::to_string);
-        if w.is_urgent {
-            if let Some(i) = get("urgent") {
-                return i;
-            }
-        }
-        if w.active_window_id.is_none() {
-            if let Some(i) = get("empty") {
-                return i;
-            }
-        }
-        if w.is_focused {
-            if let Some(i) = get("focused") {
-                return i;
-            }
-        }
-        if w.is_active {
-            if let Some(i) = get("active") {
-                return i;
-            }
-        }
-        if let Some(name) = &w.name {
-            if let Some(i) = get(name) {
-                return i;
-            }
-        }
-        if let Some(i) = get(&w.idx.to_string()) {
+        let keys = [
+            w.is_urgent.then_some("urgent".to_string()),
+            w.active_window_id.is_none().then_some("empty".to_string()),
+            w.is_focused.then_some("focused".to_string()),
+            w.is_active.then_some("active".to_string()),
+            w.name.clone(),
+            Some(w.idx.to_string()),
+        ];
+        if let Some(i) = keys.iter().flatten().find_map(|k| get(k)) {
             return i;
         }
         get("default").unwrap_or_else(|| value.to_string())
@@ -269,45 +253,63 @@ impl Workspaces {
                 cx.cancel_timer(TIMER_HOVER);
             }
         }
-        if let Some(new) = target {
-            if let Some(b) = self.buttons.iter().find(|b| b.ws_id == new) {
-                ui.set_drop(b.node, true);
-            }
+        if let Some(b) = target.and_then(|new| self.buttons.iter().find(|b| b.ws_id == new)) {
+            ui.set_drop(b.node, true);
         }
         self.dnd_target = target;
     }
 
-    fn end_drag(&mut self, ui: &mut Ui, cx: &mut Cx) {
+    fn index_of(&self, ws: u64) -> Option<usize> {
+        self.buttons.iter().position(|b| b.ws_id == ws)
+    }
+
+    /// niri index to move the workspace whose button was dragged from `start` to `pos`: that of
+    /// the nearest workspace on the same output it was dropped past.
+    fn move_target(&self, cx: &Cx, pos: usize, start: usize) -> Option<usize> {
+        let niri = &cx.shared.niri;
+        let ws = niri.workspaces.get(&self.buttons[pos].ws_id)?;
+        let same_output = |b: &Btn| niri.workspaces.get(&b.ws_id).filter(|w| w.output == ws.output);
+        let neighbor = if pos > start {
+            self.buttons[..pos].iter().rev().find_map(same_output).filter(|n| n.idx > ws.idx)
+        } else {
+            self.buttons[pos + 1..].iter().find_map(same_output).filter(|n| n.idx < ws.idx)
+        }?;
+        Some(neighbor.idx as usize)
+    }
+
+    fn end_drag(&mut self, ui: &mut Ui, commit: bool, cx: &mut Cx) {
         let Some(d) = self.press.take() else { return };
-        let Some(b) = self.buttons.get(d.btn) else { return };
-        ui.set_active(b.node, false);
-        if !d.active {
-            return;
+        if let Some(b) = self.index_of(d.ws).map(|i| &self.buttons[i]) {
+            ui.set_active(b.node, false);
         }
-        ui.remove_class(b.node, "dragging");
-        for b in &self.buttons {
-            ui.set_drop(b.node, false);
-        }
-        let ws_id = b.ws_id;
-        let final_pos = ui.child_index(self.container, b.node).unwrap_or(d.start_index);
-        if final_pos != d.start_index {
-            let focused = cx.shared.niri.workspaces.values().find(|w| w.is_focused).map(|w| w.id);
-            std::thread::spawn(move || {
-                let r = niri::action(Action::MoveWorkspaceToIndex { index: final_pos + 1, reference: Some(WorkspaceReferenceArg::Id(ws_id)) });
-                if r.is_ok() {
-                    if let Some(f) = focused.filter(|f| *f != ws_id) {
-                        let _ = niri::action(Action::FocusWorkspace { reference: WorkspaceReferenceArg::Id(f) });
-                    }
+        if d.active {
+            for b in &self.buttons {
+                ui.remove_class(b.node, "dragging");
+                ui.set_drop(b.node, false);
+            }
+            let order: Vec<usize> = {
+                let children = &ui.node(self.container).children;
+                children.iter().filter_map(|c| self.buttons.iter().position(|b| b.node == *c)).collect()
+            };
+            let mut old = std::mem::take(&mut self.buttons).into_iter().map(Some).collect::<Vec<_>>();
+            self.buttons = order.into_iter().filter_map(|i| old[i].take()).collect();
+            let target = self.index_of(d.ws).filter(|_| commit).and_then(|pos| self.move_target(cx, pos, d.start_index));
+            match target {
+                Some(index) => {
+                    let ws_id = d.ws;
+                    let focused = cx.shared.niri.workspaces.values().find(|w| w.is_focused).map(|w| w.id);
+                    std::thread::spawn(move || {
+                        let r = niri::action(Action::MoveWorkspaceToIndex { index, reference: Some(WorkspaceReferenceArg::Id(ws_id)) });
+                        if let Some(f) = focused.filter(|f| *f != ws_id && r.is_ok()) {
+                            let _ = niri::action(Action::FocusWorkspace { reference: WorkspaceReferenceArg::Id(f) });
+                        }
+                    });
                 }
-            });
+                // Nothing moves in niri, so put the buttons back in its order.
+                None => self.pending_refresh = true,
+            }
         }
-        let order: Vec<usize> = {
-            let children = &ui.node(self.container).children;
-            children.iter().filter_map(|c| self.buttons.iter().position(|b| b.node == *c)).collect()
-        };
-        let mut old = std::mem::take(&mut self.buttons).into_iter().map(Some).collect::<Vec<_>>();
-        self.buttons = order.into_iter().filter_map(|i| old[i].take()).collect();
-        if std::mem::take(&mut self.pending_refresh) || final_pos != d.start_index {
+        if std::mem::take(&mut self.pending_refresh) {
             self.refresh(ui, cx);
         }
     }
@@ -373,18 +375,24 @@ impl Module for Workspaces {
                 if let Some(i) = self.button_at(ui, hit) {
                     ui.set_active(self.buttons[i].node, true);
                     let start_index = ui.child_index(self.container, self.buttons[i].node).unwrap_or(i);
-                    self.press = Some(Drag { btn: i, start: (*x, *y), start_index, active: false });
+                    self.press = Some(Drag { ws: self.buttons[i].ws_id, start: (*x, *y), start_index, active: false });
                 }
             }
             PEv::Motion { x, y } => {
                 let over = self.button_at(ui, hit);
+                let Some(d) = &self.press else { return };
+                let Some(i) = self.index_of(d.ws) else {
+                    self.press = None;
+                    return;
+                };
+                let src = self.buttons[i].node;
                 let Some(d) = &mut self.press else { return };
-                let src = self.buttons[d.btn].node;
                 if !d.active {
                     let dist = ((x - d.start.0).powi(2) + (y - d.start.1).powi(2)).sqrt();
-                    ui.set_active(src, over == Some(d.btn));
+                    ui.set_active(src, over == Some(i));
                     if dist >= DRAG_THRESHOLD {
                         d.active = true;
+                        d.start_index = ui.child_index(self.container, src).unwrap_or(i);
                         ui.set_active(src, false);
                         ui.add_class(src, "dragging");
                     } else {
@@ -394,30 +402,24 @@ impl Module for Workspaces {
                 for (i, b) in self.buttons.iter().enumerate() {
                     ui.set_drop(b.node, Some(i) == over);
                 }
-                if let Some(o) = over {
-                    let target = self.buttons[o].node;
-                    if target != src {
-                        if let Some(tp) = ui.child_index(self.container, target) {
-                            if ui.child_index(self.container, src) != Some(tp) {
-                                ui.reorder(self.container, src, tp);
-                            }
-                        }
-                    }
+                if let Some(target) = over.map(|o| self.buttons[o].node).filter(|t| *t != src)
+                    && let Some(tp) = ui.child_index(self.container, target)
+                    && ui.child_index(self.container, src) != Some(tp)
+                {
+                    ui.reorder(self.container, src, tp);
                 }
             }
             PEv::Release { button: Button::Left, .. } => {
                 let clicked = match &self.press {
-                    Some(d) if !d.active => (self.button_at(ui, hit) == Some(d.btn)).then(|| self.buttons[d.btn].ws_id),
+                    Some(d) if !d.active => self.button_at(ui, hit).map(|i| self.buttons[i].ws_id).filter(|ws| *ws == d.ws),
                     _ => None,
                 };
-                self.end_drag(ui, cx);
-                if let Some(ws) = clicked {
-                    if !self.cfg.disable_click {
-                        focus_workspace(ws);
-                    }
+                self.end_drag(ui, true, cx);
+                if let Some(ws) = clicked.filter(|_| !self.cfg.disable_click) {
+                    focus_workspace(ws);
                 }
             }
-            PEv::DndMotion { .. } => {
+            PEv::DndMotion => {
                 let target = self.button_at(ui, hit).map(|i| self.buttons[i].ws_id);
                 self.set_dnd_target(ui, target, cx);
                 let Some(ws) = target else { return };
@@ -432,20 +434,20 @@ impl Module for Workspaces {
                     cx.timer(TIMER_HOVER, Duration::from_millis(self.cfg.drag_hover_focus_delay));
                 }
             }
-            PEv::DndLeave | PEv::Leave => {
-                if matches!(ev, PEv::DndLeave) || self.dnd_target.is_some() {
-                    self.set_dnd_target(ui, None, cx);
-                }
+            PEv::Leave => {
+                // The pointer left the bar, so no release will follow.
+                self.end_drag(ui, false, cx);
+                self.set_dnd_target(ui, None, cx);
             }
+            PEv::DndLeave => self.set_dnd_target(ui, None, cx),
             _ => {}
         }
     }
 
     fn timer(&mut self, _ui: &mut Ui, token: u64, _cx: &mut Cx) {
-        if token == TIMER_HOVER {
-            if let Some(ws) = self.hover_timer_ws.take() {
-                focus_workspace(ws);
-            }
+        // `hover_timer_ws` stays set so hovering on doesn't refocus until the target changes.
+        if let Some(ws) = self.hover_timer_ws.filter(|_| token == TIMER_HOVER) {
+            focus_workspace(ws);
         }
     }
 }

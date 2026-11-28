@@ -86,7 +86,7 @@ pub enum PEv {
     /// Delta in GDK smooth-scroll units (a wheel notch is 1.0). `discrete` is set for wheels.
     Scroll { dx: f64, dy: f64, discrete: bool },
     /// An external drag-and-drop offer is hovering.
-    DndMotion { x: f32, y: f32 },
+    DndMotion,
     DndLeave,
 }
 
@@ -102,14 +102,12 @@ pub enum Request {
     /// Show the tooltip for the hovered node right away (trigger_tooltip_query).
     TooltipNow,
     HideTooltip,
-    Redraw,
 }
 
 pub struct Shared {
     pub niri: crate::services::niri::NiriState,
     pub pulse: crate::services::pulse::PulseState,
     pub bt: crate::services::bluez::BtState,
-    pub pulse_cmd: Option<std::sync::mpsc::Sender<crate::services::pulse::Command>>,
 }
 
 pub struct Cx<'a> {
@@ -152,6 +150,42 @@ pub trait Module {
     /// Called after every layout pass so modules can react to allocations.
     fn after_layout(&mut self, _ui: &mut Ui, _cx: &mut Cx) {}
     fn shutdown(&mut self) {}
+}
+
+/// Stop flag for a module's D-Bus worker. Setting it also closes the worker's connection,
+/// so threads blocked on its message iterators return.
+#[derive(Default)]
+pub struct DbusStop(std::sync::Mutex<(bool, Option<zbus::blocking::Connection>)>);
+
+impl DbusStop {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Option<zbus::blocking::Connection>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.lock().0
+    }
+
+    /// Registers the worker's connection; false when already stopped.
+    pub fn attach(&self, conn: &zbus::blocking::Connection) -> bool {
+        let mut g = self.lock();
+        if g.0 {
+            return false;
+        }
+        g.1 = Some(conn.clone());
+        true
+    }
+
+    pub fn set(&self) {
+        let conn = {
+            let mut g = self.lock();
+            g.0 = true;
+            g.1.take()
+        };
+        if let Some(c) = conn {
+            let _ = c.close();
+        }
+    }
 }
 
 pub fn create(name: &str, cfg: &Value, tx: &Sender) -> Option<Box<dyn Module>> {

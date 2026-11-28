@@ -32,13 +32,15 @@ fn ifindex(name: &str) -> i32 {
     read_sys(name, "ifindex").and_then(|s| s.parse().ok()).unwrap_or(-1)
 }
 
-/// Finds the interface carrying the default route (lowest metric), IPv4 first, then IPv6.
-fn default_route() -> Option<(String, String)> {
+/// Finds the interface carrying the default route (lowest metric) and its gateway, IPv4
+/// first, then IPv6. With `only`, considers that interface's routes alone.
+fn default_route(only: Option<&str>) -> Option<(String, String)> {
+    let wanted = |dev: &str| only.is_none_or(|o| o == dev);
     let mut best: Option<(u32, String, String)> = None;
     if let Ok(src) = std::fs::read_to_string("/proc/net/route") {
         for line in src.lines().skip(1) {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" {
+            if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" || !wanted(f[0]) {
                 continue;
             }
             let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
@@ -48,29 +50,66 @@ fn default_route() -> Option<(String, String)> {
             let metric: u32 = f[6].parse().unwrap_or(0);
             let gw = u32::from_str_radix(f[2], 16).unwrap_or(0).to_le_bytes();
             let gw = format!("{}.{}.{}.{}", gw[0], gw[1], gw[2], gw[3]);
-            if best.as_ref().map_or(true, |b| metric < b.0) {
+            if best.as_ref().is_none_or(|b| metric < b.0) {
                 best = Some((metric, f[0].to_string(), gw));
             }
         }
     }
-    if best.is_none() {
-        if let Ok(src) = std::fs::read_to_string("/proc/net/ipv6_route") {
-            for line in src.lines() {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() < 10 || f[0] != "00000000000000000000000000000000" || f[1] != "00" || f[9] == "lo" {
-                    continue;
-                }
-                let metric = u32::from_str_radix(f[5], 16).unwrap_or(u32::MAX);
-                if best.as_ref().map_or(true, |b| metric < b.0) {
-                    best = Some((metric, f[9].to_string(), String::new()));
-                }
+    if best.is_none()
+        && let Ok(src) = std::fs::read_to_string("/proc/net/ipv6_route")
+    {
+        for line in src.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || f[0] != "00000000000000000000000000000000" || f[1] != "00" || f[9] == "lo" || !wanted(f[9]) {
+                continue;
+            }
+            let metric = u32::from_str_radix(f[5], 16).unwrap_or(u32::MAX);
+            if best.as_ref().is_none_or(|b| metric < b.0) {
+                let gw = u128::from_str_radix(f[4], 16).ok().filter(|g| *g != 0).map(|g| std::net::Ipv6Addr::from(g).to_string());
+                best = Some((metric, f[9].to_string(), gw.unwrap_or_default()));
             }
         }
     }
     best.map(|(_, i, g)| (i, g))
 }
 
-fn addresses(ifname: &str) -> (Option<(String, String, i32)>, Option<(String, String, i32)>) {
+/// waybar's wildcard match: `*` matches any run of characters.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let Some((head, rest)) = pattern.split_once('*') else { return pattern == name };
+    let Some(mut name) = name.strip_prefix(head) else { return false };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let tail = parts.pop().unwrap_or("");
+    for p in parts {
+        match name.find(p) {
+            Some(i) => name = &name[i + p.len()..],
+            None => return false,
+        }
+    }
+    name.len() >= tail.len() && name.ends_with(tail)
+}
+
+/// Resolves a configured `interface`, which may contain `*`. Among several matches the one
+/// carrying the default route wins, then one with a carrier, then the first by name.
+fn resolve_interface(pattern: &str) -> Option<String> {
+    if !pattern.contains('*') {
+        return Some(pattern.to_string());
+    }
+    let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| wildcard_match(pattern, n))
+        .collect();
+    names.sort();
+    if let Some((dev, _)) = default_route(None).filter(|(d, _)| names.contains(d)) {
+        return Some(dev);
+    }
+    names.iter().find(|n| read_sys(n, "carrier").as_deref() == Some("1")).or(names.first()).cloned()
+}
+
+type Addr = (String, String, i32);
+
+fn addresses(ifname: &str) -> (Option<Addr>, Option<Addr>) {
     let mut v4 = None;
     let mut v6 = None;
     unsafe {
@@ -265,13 +304,77 @@ fn nl80211_family(nl: &mut Nl) -> Option<u16> {
     None
 }
 
-fn wifi_info(st: &mut NetState) {
-    let Some(mut nl) = Nl::open(libc::NETLINK_GENERIC, 0) else { return };
-    let Some(fam) = nl80211_family(&mut nl) else { return };
+/// Takes network snapshots, keeping the nl80211 socket open between them.
+#[derive(Default)]
+pub struct Probe {
+    genl: Option<(Nl, u16)>,
+}
+
+impl Probe {
+    pub fn snapshot(&mut self, iface: Option<&str>) -> NetState {
+        let mut st = NetState { ifindex: -1, ..Default::default() };
+        let route = match iface {
+            Some(pattern) => resolve_interface(pattern).map(|i| {
+                let gw = default_route(Some(&i)).map(|(_, g)| g).unwrap_or_default();
+                (i, gw)
+            }),
+            None => default_route(None),
+        };
+        let Some((ifname, gw)) = route else { return st };
+        st.ifindex = ifindex(&ifname);
+        if st.ifindex < 0 {
+            return st;
+        }
+        st.gwaddr = gw;
+        st.carrier = read_sys(&ifname, "carrier").as_deref() == Some("1");
+        st.wireless = std::path::Path::new(&format!("/sys/class/net/{ifname}/wireless")).exists()
+            || std::path::Path::new(&format!("/sys/class/net/{ifname}/phy80211")).exists();
+        let (v4, v6) = addresses(&ifname);
+        if let Some((ip, mask, cidr)) = v4 {
+            st.ipaddr = ip;
+            st.netmask = mask;
+            st.cidr = cidr;
+        }
+        if let Some((ip, mask, cidr)) = v6 {
+            st.ipaddr6 = ip;
+            st.netmask6 = mask;
+            st.cidr6 = cidr;
+        }
+        st.rx_bytes = read_sys(&ifname, "statistics/rx_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
+        st.tx_bytes = read_sys(&ifname, "statistics/tx_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
+        st.link_speed = read_sys(&ifname, "speed").and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0).unwrap_or(0) as u64;
+        st.ifname = ifname;
+        if st.wireless && st.carrier {
+            self.wifi_info(&mut st);
+        }
+        st
+    }
+
+    fn wifi_info(&mut self, st: &mut NetState) {
+        if self.genl.is_none() {
+            let Some(mut nl) = Nl::open(libc::NETLINK_GENERIC, 0) else { return };
+            let Some(fam) = nl80211_family(&mut nl) else { return };
+            self.genl = Some((nl, fam));
+        }
+        let Some((nl, fam)) = &mut self.genl else { return };
+        let replies = wifi_scan(nl, *fam, st.ifindex);
+        // An empty dump may mean a timed out request; start afresh next time.
+        if replies.is_empty() {
+            self.genl = None;
+        }
+        apply_scan(st, &replies);
+    }
+}
+
+fn wifi_scan(nl: &mut Nl, fam: u16, ifindex: i32) -> Vec<Vec<u8>> {
     let mut p = Vec::new();
-    push_attr(&mut p, NL80211_ATTR_IFINDEX, &(st.ifindex as u32).to_ne_bytes());
-    for r in nl.genl(fam, NL80211_CMD_GET_SCAN, NLM_F_DUMP, &p) {
-        for (ty, d) in attrs(&r) {
+    push_attr(&mut p, NL80211_ATTR_IFINDEX, &(ifindex as u32).to_ne_bytes());
+    nl.genl(fam, NL80211_CMD_GET_SCAN, NLM_F_DUMP, &p)
+}
+
+fn apply_scan(st: &mut NetState, replies: &[Vec<u8>]) {
+    for r in replies {
+        for (ty, d) in attrs(r) {
             if ty != NL80211_ATTR_BSS {
                 continue;
             }
@@ -298,9 +401,10 @@ fn wifi_info(st: &mut NetState) {
                 }
             }
             if let Some(v) = get(BSS_SIGNAL_MBM).filter(|v| v.len() >= 4) {
-                let dbm = (i32::from_ne_bytes(v[..4].try_into().unwrap()) / 100).clamp(-90, -20);
+                let dbm = i32::from_ne_bytes(v[..4].try_into().unwrap()) / 100;
                 st.signal_dbm = dbm;
-                st.signal_strength = (100.0 - 70.0 * ((-20.0 - dbm as f32) / 70.0)) as u8;
+                // Hardware usually works between -90 and -20 dBm; map that range to 0-100%.
+                st.signal_strength = (100.0 - 100.0 * ((-20 - dbm.clamp(-90, -20)) as f32 / 70.0)).round() as u8;
             }
             if let Some(v) = get(BSS_FREQUENCY).filter(|v| v.len() >= 4) {
                 st.frequency = u32::from_ne_bytes(v[..4].try_into().unwrap()) as f64 / 1000.0;
@@ -313,53 +417,15 @@ fn wifi_info(st: &mut NetState) {
     }
 }
 
-pub fn snapshot(iface: Option<&str>) -> NetState {
-    let mut st = NetState { ifindex: -1, ..Default::default() };
-    let (ifname, gw) = match iface {
-        Some(i) => (Some(i.to_string()), String::new()),
-        None => match default_route() {
-            Some((i, g)) => (Some(i), g),
-            None => (None, String::new()),
-        },
-    };
-    let Some(ifname) = ifname else { return st };
-    st.ifindex = ifindex(&ifname);
-    if st.ifindex < 0 {
-        return st;
-    }
-    st.gwaddr = gw;
-    st.carrier = read_sys(&ifname, "carrier").as_deref() == Some("1");
-    st.wireless = std::path::Path::new(&format!("/sys/class/net/{ifname}/wireless")).exists()
-        || std::path::Path::new(&format!("/sys/class/net/{ifname}/phy80211")).exists();
-    let (v4, v6) = addresses(&ifname);
-    if let Some((ip, mask, cidr)) = v4 {
-        st.ipaddr = ip;
-        st.netmask = mask;
-        st.cidr = cidr;
-    }
-    if let Some((ip, mask, cidr)) = v6 {
-        st.ipaddr6 = ip;
-        st.netmask6 = mask;
-        st.cidr6 = cidr;
-    }
-    st.rx_bytes = read_sys(&ifname, "statistics/rx_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
-    st.tx_bytes = read_sys(&ifname, "statistics/tx_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
-    st.link_speed = read_sys(&ifname, "speed").and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0).unwrap_or(0) as u64;
-    st.ifname = ifname;
-    if st.wireless && st.carrier {
-        wifi_info(&mut st);
-    }
-    st
-}
-
 /// Calls `on_change` with a fresh snapshot every `interval` and on rtnetlink events.
 pub fn watch(iface: Option<String>, interval: Duration, mut on_change: impl FnMut(NetState) -> bool) {
     // RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE
     let events = Nl::open(libc::NETLINK_ROUTE, 0x1 | 0x10 | 0x40 | 0x100 | 0x400);
     let mut buf = vec![0u8; 16384];
     let mut next_tick = std::time::Instant::now();
+    let mut probe = Probe::default();
     loop {
-        if !on_change(snapshot(iface.as_deref())) {
+        if !on_change(probe.snapshot(iface.as_deref())) {
             return;
         }
         next_tick += interval;
@@ -383,7 +449,7 @@ pub fn watch(iface: Option<String>, interval: Duration, mut on_change: impl FnMu
                         // Let bursts settle before taking the snapshot.
                         std::thread::sleep(Duration::from_millis(50));
                         while unsafe { libc::recv(nl.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT) } > 0 {}
-                        if !on_change(snapshot(iface.as_deref())) {
+                        if !on_change(probe.snapshot(iface.as_deref())) {
                             return;
                         }
                     }

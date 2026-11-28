@@ -23,11 +23,6 @@ button.focused:hover {
   background-color: rgba(255, 255, 255, 0.35);
 }
 
-button.dragging {
-  opacity: 0.6;
-  background-color: rgba(102, 204, 255, 0.3);
-}
-
 button.drag-over {
   background-color: rgba(102, 255, 153, 0.2);
   border: 1px dashed rgba(102, 255, 153, 0.6);

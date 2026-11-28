@@ -14,7 +14,10 @@ use crate::ui::Ui;
 /// Renders the bar for a fake output with canned compositor/audio/bluetooth state into PNG files,
 /// without connecting to Wayland. Custom modules run their real commands.
 pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale: f32, wait: Duration) -> Result<(), String> {
-    let config = crate::config::load_json(config_path)?;
+    let (config, problems) = crate::config::load(config_path)?;
+    for p in &problems {
+        eprintln!("config: {p}");
+    }
     let cfg = match &config {
         Value::Array(a) => a.first().cloned().unwrap_or(Value::Null),
         v => v.clone(),
@@ -23,7 +26,7 @@ pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale:
     let engine = Rc::new(theme.engine);
     let mut te = TextEngine::new();
     let output = "PREVIEW-1";
-    let mut shared = Shared { niri: Default::default(), pulse: mock_pulse(), bt: mock_bt(), pulse_cmd: None };
+    let mut shared = Shared { niri: Default::default(), pulse: mock_pulse(), bt: mock_bt() };
     for ev in mock_niri(output) {
         shared.niri.apply(&ev);
     }
@@ -62,10 +65,10 @@ pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale:
     while Instant::now() < deadline {
         let _ = event_loop.dispatch(Some(deadline.saturating_duration_since(Instant::now())), &mut queue);
         for msg in queue.drain(..) {
-            if let Msg::Module(id, payload) = msg {
-                if let Some(i) = modules.iter().position(|m| m.id() == id) {
-                    modules[i].message(&mut ui, payload, &mut cx!(i));
-                }
+            if let Msg::Module(id, payload) = msg
+                && let Some(i) = modules.iter().position(|m| m.id() == id)
+            {
+                modules[i].message(&mut ui, payload, &mut cx!(i));
             }
         }
     }
@@ -95,27 +98,15 @@ pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale:
         .collect();
     std::fs::write(&tips, dump).map_err(|e| e.to_string())?;
 
-    let mut tip = Ui::new(engine.clone(), "tooltip");
-    let root = tip.root;
-    tip.add_class(root, "background");
-    tip.add_class(root, "csd");
-    let bx = tip.add_box(root, "box", false);
-    tip.add_label(bx, "Firefox — <b>Example</b> page\nSecond line", true);
+    let mut tip = crate::app::tooltip_ui(engine.clone(), "Firefox — <b>Example</b> page\nSecond line");
     tip.scale = scale;
-    let (w, h) = tip.natural_size(&mut te, Instant::now());
-    tip.width = w.ceil();
-    tip.height = h.ceil();
+    let (w, h) = crate::app::popup_size(&mut tip, &mut te);
+    tip.width = w as f32;
+    tip.height = h as f32;
     let p = out.with_file_name(format!("{}-tooltip.png", out.file_stem().and_then(|s| s.to_str()).unwrap_or("preview")));
     save(&mut tip, &mut te, settled, &p)?;
     println!("{}", p.display());
 
-    let mut menu = Ui::new(engine, "window");
-    let root = menu.root;
-    for c in ["background", "csd", "popup"] {
-        menu.add_class(root, c);
-    }
-    let deco = menu.add_box(root, "decoration", false);
-    let mbox = menu.add_box(deco, "menu", true);
     let labels: Vec<String> = cfg
         .get("cffi/niri_window_buttons")
         .and_then(|w| w.get("context_menu"))
@@ -123,31 +114,15 @@ pub fn run(config_path: &Path, style_path: &Path, out: &Path, width: f32, scale:
         .map(|a| a.iter().filter_map(|i| i.get("label").and_then(Value::as_str).map(str::to_string)).collect())
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["Maximize Column".into(), "Toggle Floating".into(), "Close Window".into()]);
-    let mut items = Vec::new();
-    for l in &labels {
-        let mi = menu.add_box(mbox, "menuitem", false);
-        let lb = menu.add_label(mi, l, false);
-        if let Some(d) = menu.label_mut(lb) {
-            d.xalign = 0.0;
-        }
-        items.push(mi);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let (mut menu, _, items) = crate::app::menu_ui(engine, &labels);
+    if let Some(&hovered) = items.get(1).or(items.first()) {
+        menu.set_state(hovered, crate::css::style::ST_HOVER, true);
     }
-    menu.set_state(items[1], crate::css::style::ST_HOVER, true);
     menu.scale = scale;
-    menu.update_styles(Instant::now());
-    let deco_style = menu.node(deco).style.clone();
-    let mut inset = [0.0f32; 4];
-    for s in deco_style.box_shadow.iter().filter(|s| !s.inset) {
-        let r = s.blur + s.spread;
-        inset = [inset[0].max(r - s.y), inset[1].max(r + s.x), inset[2].max(r + s.y), inset[3].max(r - s.x)];
-    }
-    for i in 0..4 {
-        inset[i] -= deco_style.margin[i];
-    }
-    menu.root_inset = inset.map(|v| v.max(0.0).ceil());
-    let (w, h) = menu.natural_size(&mut te, Instant::now());
-    menu.width = (w + menu.root_inset[1] + menu.root_inset[3]).ceil();
-    menu.height = (h + menu.root_inset[0] + menu.root_inset[2]).ceil();
+    let (w, h) = crate::app::popup_size(&mut menu, &mut te);
+    menu.width = w as f32;
+    menu.height = h as f32;
     let p = out.with_file_name(format!("{}-menu.png", out.file_stem().and_then(|s| s.to_str()).unwrap_or("preview")));
     save(&mut menu, &mut te, settled, &p)?;
     println!("{}", p.display());
