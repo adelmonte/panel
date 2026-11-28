@@ -1291,6 +1291,10 @@ impl Module for WindowButtons {
                 }
                 self.set_hovered(ui, None, cx);
                 self.set_dnd_target(ui, None, cx);
+                // Clicks elsewhere never reach the bar, so leaving it ends a selection that wasn't used.
+                if self.menu.is_none() {
+                    self.clear_selection(ui);
+                }
             }
             PEv::Press { button, x, serial, .. } => {
                 if *button == Button::Left
@@ -1402,8 +1406,10 @@ impl Module for WindowButtons {
         }
     }
 
-    fn menu_closed(&mut self, _ui: &mut Ui, _cx: &mut Cx) {
-        self.menu = None;
+    fn menu_closed(&mut self, ui: &mut Ui, _cx: &mut Cx) {
+        if matches!(self.menu.take(), Some(MenuCtx::Multi { .. })) {
+            self.clear_selection(ui);
+        }
     }
 
     fn after_layout(&mut self, ui: &mut Ui, cx: &mut Cx) {
