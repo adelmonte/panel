@@ -127,7 +127,7 @@ fn get_json(url: &str) -> Result<Value, String> {
 }
 
 fn fetch(s: &Settings) -> Result<Report, String> {
-    let base = "http://api.openweathermap.org/data/2.5";
+    let base = "https://api.openweathermap.org/data/2.5";
     let args = format!("q={}&appid={}&units={}", encode(&s.location), encode(&s.api_key), encode(&s.units));
     let error = |v: &Value| v.get("message").and_then(Value::as_str).unwrap_or("bad response").to_string();
     let cur = get_json(&format!("{base}/weather?{args}"))?;

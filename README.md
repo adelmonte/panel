@@ -164,7 +164,7 @@ for the next 15 hours, and a grid of daily highs and lows.
 
 | Key | Default | |
 |---|---|---|
-| `location` | required | OpenWeatherMap query, e.g. `London,GB`. Requests use plain HTTP, so the key is sent unencrypted. |
+| `location` | required | OpenWeatherMap query, e.g. `London,GB`. |
 | `location-name` | `location` | Shown in the tooltip |
 | `api-key` or `api-key-file` | required | The key, or a file containing it (keep that file `chmod 600`) |
 | `units` | `metric` | `metric`, `imperial` or `standard` |
