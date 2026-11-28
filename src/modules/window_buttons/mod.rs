@@ -40,6 +40,9 @@ pub fn config_problems(cfg: &Value) -> Vec<String> {
 const T_TOOLTIP: u64 = 1 << 60;
 const T_DND: u64 = 2 << 60;
 const T_SMOOTH: u64 = 4 << 60;
+const T_SELECTION: u64 = 5 << 60;
+/// How long an unused multi-select survives the pointer leaving the bar.
+const SELECTION_GRACE: Duration = Duration::from_millis(500);
 const ID_MASK: u64 = (1 << 60) - 1;
 
 /// Sent by the reposition thread once niri has handled a drag.
@@ -111,6 +114,7 @@ pub struct WindowButtons {
     skip_clicked: bool,
     last_click: Instant,
     menu: Option<MenuCtx>,
+    selection_timer: bool,
     dnd_target: Option<u64>,
     dnd_timer: Option<u64>,
     hovered: Option<u64>,
@@ -221,6 +225,7 @@ impl WindowButtons {
             skip_clicked: false,
             last_click: Instant::now() - Duration::from_secs(1),
             menu: None,
+            selection_timer: false,
             dnd_target: None,
             dnd_timer: None,
             hovered: None,
@@ -695,6 +700,13 @@ impl WindowButtons {
         let ids = if exact_ids.is_empty() { fuzzy_matches } else { exact_ids };
         for id in ids {
             self.mark_urgent(ui, id);
+        }
+    }
+
+    fn start_selection_timer(&mut self, cx: &mut Cx) {
+        if !self.selection.is_empty() {
+            self.selection_timer = true;
+            cx.timer(T_SELECTION, SELECTION_GRACE);
         }
     }
 
@@ -1268,6 +1280,9 @@ impl Module for WindowButtons {
         let over = self.button_at(ui, hit);
         match ev {
             PEv::Motion { x, .. } => {
+                if std::mem::take(&mut self.selection_timer) {
+                    cx.cancel_timer(T_SELECTION);
+                }
                 if self.press.is_some() {
                     self.drag_motion(ui, *x, cx);
                 }
@@ -1293,7 +1308,7 @@ impl Module for WindowButtons {
                 self.set_dnd_target(ui, None, cx);
                 // Clicks elsewhere never reach the bar, so leaving it ends a selection that wasn't used.
                 if self.menu.is_none() {
-                    self.clear_selection(ui);
+                    self.start_selection_timer(cx);
                 }
             }
             PEv::Press { button, x, serial, .. } => {
@@ -1350,6 +1365,10 @@ impl Module for WindowButtons {
     fn timer(&mut self, ui: &mut Ui, token: u64, cx: &mut Cx) {
         let wid = token & ID_MASK;
         match token & !ID_MASK {
+            T_SELECTION => {
+                self.selection_timer = false;
+                self.clear_selection(ui);
+            }
             T_TOOLTIP => {
                 if self.tooltip_timer == Some(wid) {
                     self.tooltip_timer = None;
@@ -1406,9 +1425,9 @@ impl Module for WindowButtons {
         }
     }
 
-    fn menu_closed(&mut self, ui: &mut Ui, _cx: &mut Cx) {
+    fn menu_closed(&mut self, _ui: &mut Ui, cx: &mut Cx) {
         if matches!(self.menu.take(), Some(MenuCtx::Multi { .. })) {
-            self.clear_selection(ui);
+            self.start_selection_timer(cx);
         }
     }
 
