@@ -1,520 +1,239 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 
-use niri_ipc::{Action, Event, Reply, Request, Workspace, socket::Socket};
+use niri_ipc::{Action, Event, Request, Response};
 
-#[derive(Debug, thiserror::Error)]
-pub enum ModuleError {
-    #[error("niri IPC: {0}")]
-    CompositorIpc(#[from] std::io::Error),
-    #[error("niri replied with an error: {0}")]
-    CompositorReply(String),
-    #[error("unexpected niri response, expected {0}")]
-    UnexpectedResponse(&'static str),
-}
+use super::settings::{MultiSelectAction, WindowAction};
+use crate::services::niri::{self, NiriState};
 
-impl ModuleError {
-    fn unexpected_response(expected: &'static str, _got: niri_ipc::Response) -> Self {
-        ModuleError::UnexpectedResponse(expected)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CompositorClient;
-
-impl CompositorClient {
-    pub fn focus_window(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::FocusWindow { id: window_id })
-    }
-
-    pub fn close_window(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::CloseWindow { id: Some(window_id) })
-    }
-
-    pub fn maximize_window_column(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MaximizeColumn {})
-    }
-
-    pub fn maximize_window_to_edges(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focus_window(window_id)?;
-        send_action(Action::MaximizeWindowToEdges { id: Some(window_id) })
-    }
-
-    pub fn center_column(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::CenterColumn {})
-    }
-
-    pub fn fullscreen_window(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::FullscreenWindow { id: Some(window_id) })
-    }
-
-    pub fn toggle_floating(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::ToggleWindowFloating { id: Some(window_id) })
+impl WindowAction {
+    /// The niri action for this window action, and whether the window must be focused first
+    /// because the action works on the focused window or column.
+    fn niri(&self, id: u64) -> Option<(bool, Action)> {
+        use WindowAction as W;
+        Some(match self {
+            W::None | W::Menu | W::ToggleTitle => return None,
+            W::FocusWindow => (false, Action::FocusWindow { id }),
+            W::CloseWindow => (false, Action::CloseWindow { id: Some(id) }),
+            W::FullscreenWindow => (false, Action::FullscreenWindow { id: Some(id) }),
+            W::ToggleWindowedFullscreen => (false, Action::ToggleWindowedFullscreen { id: Some(id) }),
+            W::ToggleWindowFloating => (false, Action::ToggleWindowFloating { id: Some(id) }),
+            W::CenterWindow => (false, Action::CenterWindow { id: Some(id) }),
+            W::MaximizeWindowToEdges => (true, Action::MaximizeWindowToEdges { id: Some(id) }),
+            W::MaximizeColumn => (true, Action::MaximizeColumn {}),
+            W::CenterColumn => (true, Action::CenterColumn {}),
+            W::CenterVisibleColumns => (true, Action::CenterVisibleColumns {}),
+            W::ExpandColumnToAvailableWidth => (true, Action::ExpandColumnToAvailableWidth {}),
+            W::ConsumeWindowIntoColumn => (true, Action::ConsumeWindowIntoColumn {}),
+            W::ExpelWindowFromColumn => (true, Action::ExpelWindowFromColumn {}),
+            W::ResetWindowHeight => (true, Action::ResetWindowHeight { id: None }),
+            W::SwitchPresetColumnWidth => (true, Action::SwitchPresetColumnWidth {}),
+            W::SwitchPresetWindowHeight => (true, Action::SwitchPresetWindowHeight { id: None }),
+            W::MoveWindowToWorkspaceDown => (true, Action::MoveWindowToWorkspaceDown { focus: false }),
+            W::MoveWindowToWorkspaceUp => (true, Action::MoveWindowToWorkspaceUp { focus: false }),
+            W::MoveWindowToMonitorLeft => (true, Action::MoveWindowToMonitorLeft {}),
+            W::MoveWindowToMonitorRight => (true, Action::MoveWindowToMonitorRight {}),
+            W::MoveWindowToMonitorUp => (true, Action::MoveWindowToMonitorUp {}),
+            W::MoveWindowToMonitorDown => (true, Action::MoveWindowToMonitorDown {}),
+            W::ToggleColumnTabbedDisplay => (true, Action::ToggleColumnTabbedDisplay {}),
+            W::FocusWorkspacePrevious => (true, Action::FocusWorkspacePrevious {}),
+            W::MoveColumnLeft => (true, Action::MoveColumnLeft {}),
+            W::MoveColumnRight => (true, Action::MoveColumnRight {}),
+            W::MoveColumnToFirst => (true, Action::MoveColumnToFirst {}),
+            W::MoveColumnToLast => (true, Action::MoveColumnToLast {}),
+            W::MoveWindowDown => (true, Action::MoveWindowDown {}),
+            W::MoveWindowUp => (true, Action::MoveWindowUp {}),
+            W::MoveWindowDownOrToWorkspaceDown => (true, Action::MoveWindowDownOrToWorkspaceDown {}),
+            W::MoveWindowUpOrToWorkspaceUp => (true, Action::MoveWindowUpOrToWorkspaceUp {}),
+            W::MoveColumnLeftOrToMonitorLeft => (true, Action::MoveColumnLeftOrToMonitorLeft {}),
+            W::MoveColumnRightOrToMonitorRight => (true, Action::MoveColumnRightOrToMonitorRight {}),
+        })
     }
 
-    pub fn center_window(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::CenterWindow { id: Some(window_id) })
-    }
-
-    pub fn center_visible_columns(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::CenterVisibleColumns {})
-    }
-
-    pub fn expand_column_to_available_width(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::ExpandColumnToAvailableWidth {})
-    }
-
-    pub fn toggle_windowed_fullscreen(&self, window_id: u64) -> Result<(), ModuleError> {
-        send_action(Action::ToggleWindowedFullscreen { id: Some(window_id) })
-    }
-
-    pub fn consume_window_into_column(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::ConsumeWindowIntoColumn {})
-    }
-
-    pub fn expel_window_from_column(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::ExpelWindowFromColumn {})
-    }
-
-    pub fn reset_window_height(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::ResetWindowHeight { id: None })
-    }
-
-    pub fn switch_preset_column_width(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::SwitchPresetColumnWidth {})
-    }
-
-    pub fn switch_preset_window_height(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::SwitchPresetWindowHeight { id: None })
-    }
-
-    pub fn move_window_to_workspace_down(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToWorkspaceDown { focus: false })
-    }
-
-    pub fn move_window_to_workspace_up(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToWorkspaceUp { focus: false })
-    }
-
-    pub fn move_window_to_monitor_left(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToMonitorLeft {})
-    }
-
-    pub fn move_window_to_monitor_right(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToMonitorRight {})
-    }
-
-    pub fn move_window_to_monitor_up(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToMonitorUp {})
-    }
-
-    pub fn move_window_to_monitor_down(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowToMonitorDown {})
-    }
-
-    pub fn toggle_column_tabbed_display(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::ToggleColumnTabbedDisplay {})
-    }
-
-    pub fn focus_workspace_previous(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::FocusWorkspacePrevious {})
-    }
-
-    pub fn move_column_left(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnLeft {})
-    }
-
-    pub fn move_column_right(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnRight {})
-    }
-
-    pub fn move_column_to_first(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnToFirst {})
-    }
-
-    pub fn move_column_to_last(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnToLast {})
-    }
-
-    pub fn move_window_down(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowDown {})
-    }
-
-    pub fn move_window_up(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowUp {})
-    }
-
-    pub fn move_window_down_or_to_workspace_down(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowDownOrToWorkspaceDown {})
-    }
-
-    pub fn move_window_up_or_to_workspace_up(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveWindowUpOrToWorkspaceUp {})
-    }
-
-    pub fn move_column_left_or_to_monitor_left(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnLeftOrToMonitorLeft {})
-    }
-
-    pub fn move_column_right_or_to_monitor_right(&self, window_id: u64) -> Result<(), ModuleError> {
-        self.focused_action(window_id, Action::MoveColumnRightOrToMonitorRight {})
-    }
-
-    fn focused_action(&self, window_id: u64, action: Action) -> Result<(), ModuleError> {
-        self.focus_window(window_id)?;
-        send_action(action)
-    }
-
-    /// Moves each window's column right after the column of its paired window (to the
-    /// first column for `None`), one after another, then restores the focus.
-    pub fn place_windows(&self, plan: &[(u64, Option<u64>)], keep_stacked: bool) -> Result<(), ModuleError> {
-        let original_focus = query_windows()?.iter().find(|w| w.is_focused).map(|w| w.id);
-        let mut moved = false;
-        for &(window_id, after) in plan {
-            if let Err(e) = self.place_window(window_id, after, keep_stacked, &mut moved) {
-                tracing::error!("moving window {} failed: {}", window_id, e);
-            }
+    /// Runs the action on window `id`. Blocks on niri IPC, so call it off the UI thread.
+    pub fn run(&self, id: u64) -> Result<(), String> {
+        let Some((focus_first, action)) = self.niri(id) else { return Ok(()) };
+        if focus_first {
+            niri::action(Action::FocusWindow { id })?;
         }
-        if let Some(focus) = original_focus.filter(|_| moved) {
-            self.focus_window(focus)?;
-        }
-        Ok(())
-    }
-
-    fn place_window(&self, window_id: u64, after: Option<u64>, keep_stacked: bool, moved: &mut bool) -> Result<(), ModuleError> {
-        fn find(windows: &[niri_ipc::Window], id: u64) -> Option<(Option<u64>, (usize, usize))> {
-            windows.iter().find(|w| w.id == id).and_then(|w| Some((w.workspace_id, w.layout.pos_in_scrolling_layout?)))
-        }
-        let mut windows = query_windows()?;
-        let Some((workspace, (_, tile))) = find(&windows, window_id) else { return Ok(()) };
-        if tile > 1 && !keep_stacked {
-            self.focus_window(window_id)?;
-            *moved = true;
-            send_action(Action::ExpelWindowFromColumn {})?;
-            windows = query_windows()?;
-        }
-        let Some((_, (current, _))) = find(&windows, window_id) else { return Ok(()) };
-        let target = match after {
-            None => 1,
-            Some(a) => match find(&windows, a) {
-                Some((ws, (col, _))) if ws == workspace && col < current => col + 1,
-                Some((ws, (col, _))) if ws == workspace && col > current => col,
-                _ => return Ok(()),
-            },
-        };
-        if target != current {
-            self.focus_window(window_id)?;
-            *moved = true;
-            send_action(Action::MoveColumnToIndex { index: target })?;
-        }
-        Ok(())
+        niri::action(action)
     }
 }
 
-pub fn query_windows() -> Result<Vec<niri_ipc::Window>, ModuleError> {
-    match send_request(Request::Windows)? {
-        Ok(niri_ipc::Response::Windows(windows)) => Ok(windows),
-        Ok(other) => Err(ModuleError::unexpected_response("Windows", other)),
-        Err(msg) => Err(ModuleError::CompositorReply(msg)),
+impl MultiSelectAction {
+    pub fn window_action(&self) -> WindowAction {
+        use MultiSelectAction as M;
+        use WindowAction as W;
+        match self {
+            M::CloseWindows => W::CloseWindow,
+            M::MoveToWorkspaceUp => W::MoveWindowToWorkspaceUp,
+            M::MoveToWorkspaceDown => W::MoveWindowToWorkspaceDown,
+            M::MoveToMonitorLeft => W::MoveWindowToMonitorLeft,
+            M::MoveToMonitorRight => W::MoveWindowToMonitorRight,
+            M::MoveToMonitorUp => W::MoveWindowToMonitorUp,
+            M::MoveToMonitorDown => W::MoveWindowToMonitorDown,
+            M::MoveColumnLeft => W::MoveColumnLeft,
+            M::MoveColumnRight => W::MoveColumnRight,
+            M::ToggleFloating => W::ToggleWindowFloating,
+            M::FullscreenWindows => W::FullscreenWindow,
+            M::MaximizeColumns => W::MaximizeColumn,
+            M::CenterColumns => W::CenterColumn,
+            M::ConsumeIntoColumn => W::ConsumeWindowIntoColumn,
+            M::ToggleTabbedDisplay => W::ToggleColumnTabbedDisplay,
+        }
     }
 }
 
-fn send_action(action: Action) -> Result<(), ModuleError> {
-    validate_handled(send_request(Request::Action(action))?)
-}
-
-fn send_request(request: Request) -> Result<Reply, ModuleError> {
-    Socket::connect()
-        .map_err(ModuleError::CompositorIpc)?
-        .send(request)
-        .map_err(ModuleError::CompositorIpc)
-}
-
-fn validate_handled(response: Reply) -> Result<(), ModuleError> {
-    match response {
-        Ok(niri_ipc::Response::Handled) => Ok(()),
-        Ok(other) => Err(ModuleError::unexpected_response("Handled", other)),
-        Err(msg) => Err(ModuleError::CompositorReply(msg)),
+fn query_windows() -> Result<Vec<niri_ipc::Window>, String> {
+    match niri::request(Request::Windows).map_err(|e| e.to_string())? {
+        Ok(Response::Windows(windows)) => Ok(windows),
+        Ok(other) => Err(format!("unexpected response: {other:?}")),
+        Err(e) => Err(e),
     }
 }
 
-#[derive(Debug)]
-pub struct WindowTracker {
-    state: Option<TrackerState>,
+/// Moves each window's column right after the column of its paired window (to the first
+/// column for `None`), one after another, then restores the focus. Blocks on niri IPC.
+pub fn place_windows(plan: &[(u64, Option<u64>)], keep_stacked: bool) -> Result<(), String> {
+    let original_focus = query_windows()?.iter().find(|w| w.is_focused).map(|w| w.id);
+    let mut moved = false;
+    for &(window_id, after) in plan {
+        if let Err(e) = place_window(window_id, after, keep_stacked, &mut moved) {
+            tracing::error!("moving window {} failed: {}", window_id, e);
+        }
+    }
+    if let Some(focus) = original_focus.filter(|_| moved) {
+        niri::action(Action::FocusWindow { id: focus })?;
+    }
+    Ok(())
+}
+
+fn place_window(window_id: u64, after: Option<u64>, keep_stacked: bool, moved: &mut bool) -> Result<(), String> {
+    fn find(windows: &[niri_ipc::Window], id: u64) -> Option<(Option<u64>, (usize, usize))> {
+        windows.iter().find(|w| w.id == id).and_then(|w| Some((w.workspace_id, w.layout.pos_in_scrolling_layout?)))
+    }
+    let mut windows = query_windows()?;
+    let Some((workspace, (_, tile))) = find(&windows, window_id) else { return Ok(()) };
+    if tile > 1 && !keep_stacked {
+        niri::action(Action::FocusWindow { id: window_id })?;
+        *moved = true;
+        niri::action(Action::ExpelWindowFromColumn {})?;
+        windows = query_windows()?;
+    }
+    let Some((_, (current, _))) = find(&windows, window_id) else { return Ok(()) };
+    let target = match after {
+        None => 1,
+        Some(a) => match find(&windows, a) {
+            Some((ws, (col, _))) if ws == workspace && col < current => col + 1,
+            Some((ws, (col, _))) if ws == workspace && col > current => col,
+            _ => return Ok(()),
+        },
+    };
+    if target != current {
+        niri::action(Action::FocusWindow { id: window_id })?;
+        *moved = true;
+        niri::action(Action::MoveColumnToIndex { index: target })?;
+    }
+    Ok(())
+}
+
+/// What the taskbar remembers on top of niri's state: the last focused tiled window of each
+/// workspace, and which tiled window each floating window is listed next to.
+#[derive(Debug, Default)]
+pub struct FocusHistory {
+    focused: Option<u64>,
+    last_focused: BTreeMap<u64, u64>,
     floating_anchors: HashMap<u64, u64>,
 }
 
-#[derive(Debug)]
-enum TrackerState {
-    WindowsOnly(Vec<niri_ipc::Window>),
-    WorkspacesOnly(Vec<Workspace>),
-    Ready {
-        windows: BTreeMap<u64, niri_ipc::Window>,
-        workspaces: BTreeMap<u64, Workspace>,
-        last_focused_per_workspace: BTreeMap<u64, u64>,
-    },
-}
-
-/// Records `id` as the last focused tiled window of its workspace.
-fn remember_focus(windows: &BTreeMap<u64, niri_ipc::Window>, last_focused: &mut BTreeMap<u64, u64>, id: u64) {
-    if let Some(ws_id) = windows.get(&id).filter(|w| w.layout.pos_in_scrolling_layout.is_some()).and_then(|w| w.workspace_id) {
-        last_focused.insert(ws_id, id);
-    }
-}
-
-impl WindowTracker {
-    pub fn new() -> Self {
-        Self { state: None, floating_anchors: HashMap::new() }
-    }
-
-    /// Starts from an already known compositor state (module created mid-stream).
-    pub fn from_state(windows: &BTreeMap<u64, niri_ipc::Window>, workspaces: &BTreeMap<u64, Workspace>) -> Self {
-        let state = (!workspaces.is_empty() || !windows.is_empty()).then(|| TrackerState::Ready {
-            windows: windows.clone(),
-            workspaces: workspaces.clone(),
-            last_focused_per_workspace: BTreeMap::new(),
-        });
-        Self { state, floating_anchors: HashMap::new() }
-    }
-
-    pub fn snapshot(&mut self, filter_workspace: bool) -> Option<WindowSnapshot> {
-        if let Some(TrackerState::Ready { windows, workspaces, last_focused_per_workspace }) = &self.state {
-            Some(Self::generate_snapshot(windows, workspaces, last_focused_per_workspace, &mut self.floating_anchors, filter_workspace))
-        } else {
-            None
+impl FocusHistory {
+    /// Updates the history after `ev` has been applied to `niri`.
+    pub fn update(&mut self, niri: &NiriState, ev: &Event) {
+        if let Event::WindowClosed { id } = ev {
+            self.last_focused.retain(|_, w| w != id);
+            self.floating_anchors.remove(id);
+            self.floating_anchors.retain(|_, anchor| anchor != id);
         }
-    }
-
-    pub fn process_event(&mut self, event: &Event, filter_workspace: bool) -> Option<WindowSnapshot> {
-        use TrackerState::*;
-
-        let event = event.clone();
-        match event {
-            Event::WindowsChanged { windows } => {
-                self.state = match self.state.take() {
-                    Some(WorkspacesOnly(ws)) => Some(Ready {
-                        windows: windows.iter().map(|w| (w.id, w.clone())).collect(),
-                        workspaces: ws.into_iter().map(|w| (w.id, w)).collect(),
-                        last_focused_per_workspace: BTreeMap::new(),
-                    }),
-                    Some(Ready { workspaces, last_focused_per_workspace, .. }) => Some(Ready {
-                        windows: windows.iter().map(|w| (w.id, w.clone())).collect(),
-                        workspaces,
-                        last_focused_per_workspace,
-                    }),
-                    _ => Some(WindowsOnly(windows)),
-                };
-            }
-            Event::WorkspacesChanged { workspaces } => {
-                self.state = match self.state.take() {
-                    Some(WindowsOnly(wins)) => Some(Ready {
-                        windows: wins.iter().map(|w| (w.id, w.clone())).collect(),
-                        workspaces: workspaces.into_iter().map(|w| (w.id, w)).collect(),
-                        last_focused_per_workspace: BTreeMap::new(),
-                    }),
-                    Some(Ready { windows, last_focused_per_workspace, .. }) => Some(Ready {
-                        windows,
-                        workspaces: workspaces.into_iter().map(|w| (w.id, w)).collect(),
-                        last_focused_per_workspace,
-                    }),
-                    _ => Some(WorkspacesOnly(workspaces)),
-                };
-            }
-            Event::WindowClosed { id } => {
-                if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
-                    windows.remove(&id);
-                    last_focused_per_workspace.retain(|_, w| *w != id);
-                }
-                self.floating_anchors.remove(&id);
-                self.floating_anchors.retain(|_, anchor_id| *anchor_id != id);
-            }
-            Event::WindowOpenedOrChanged { window } => {
-                if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
-                    if window.is_focused {
-                        if let Some(old_focused) = windows.values().find(|w| w.is_focused).map(|w| w.id) {
-                            remember_focus(windows, last_focused_per_workspace, old_focused);
-                        }
-                        for w in windows.values_mut() {
-                            w.is_focused = false;
-                        }
-                    }
-                    windows.insert(window.id, window);
-                }
-            }
-            Event::WindowFocusChanged { id } => {
-                if let Some(Ready { windows, last_focused_per_workspace, .. }) = &mut self.state {
-                    if let Some(old_focused) = windows.values().find(|w| w.is_focused).map(|w| w.id) {
-                        remember_focus(windows, last_focused_per_workspace, old_focused);
-                    }
-                    for window in windows.values_mut() {
-                        window.is_focused = Some(window.id) == id;
-                    }
-                    if let Some(focused_id) = id {
-                        remember_focus(windows, last_focused_per_workspace, focused_id);
-                    }
-                }
-            }
-            Event::WorkspaceActivated { id, focused } => {
-                if let Some(Ready { workspaces, .. }) = &mut self.state {
-                    let activated_output = workspaces.get(&id).and_then(|ws| ws.output.clone());
-                    for ws in workspaces.values_mut() {
-                        if ws.output == activated_output {
-                            ws.is_active = ws.id == id;
-                        }
-                        if focused {
-                            ws.is_focused = ws.id == id;
-                        }
-                    }
-                }
-            }
-            Event::WorkspaceActiveWindowChanged { workspace_id, active_window_id } => {
-                if let Some(Ready { workspaces, .. }) = &mut self.state
-                    && let Some(ws) = workspaces.get_mut(&workspace_id)
+        let focused = niri.windows.values().find(|w| w.is_focused).map(|w| w.id);
+        if focused != self.focused {
+            for id in [self.focused, focused].into_iter().flatten() {
+                if let Some(w) = niri.windows.get(&id).filter(|w| w.layout.pos_in_scrolling_layout.is_some())
+                    && let Some(ws) = w.workspace_id
                 {
-                    ws.active_window_id = active_window_id;
+                    self.last_focused.insert(ws, id);
                 }
             }
-            Event::WindowUrgencyChanged { id, urgent } => {
-                if let Some(Ready { windows, .. }) = &mut self.state
-                    && let Some(window) = windows.get_mut(&id)
-                {
-                    window.is_urgent = urgent;
-                }
-            }
-            Event::WindowLayoutsChanged { changes } => {
-                if let Some(Ready { windows, .. }) = &mut self.state {
-                    for (win_id, layout) in changes {
-                        if let Some(window) = windows.get_mut(&win_id) {
-                            window.layout = layout;
-                        } else {
-                            tracing::warn!(win_id, ?layout, "layout update for unknown window");
-                        }
-                    }
-                }
-            }
-            _ => {}
+            self.focused = focused;
         }
-
-        self.snapshot(filter_workspace)
     }
 
-    fn generate_snapshot(
-        windows: &BTreeMap<u64, niri_ipc::Window>,
-        workspaces: &BTreeMap<u64, Workspace>,
-        last_focused_per_workspace: &BTreeMap<u64, u64>,
-        floating_anchors: &mut HashMap<u64, u64>,
-        filter_workspace: bool,
-    ) -> WindowSnapshot {
-        struct WindowWithWorkspace<'a> {
-            window: &'a niri_ipc::Window,
-            workspace: &'a Workspace,
+    /// The windows to show, ordered by output, workspace, column and tile, with floating
+    /// windows placed after their anchor.
+    pub fn snapshot(&mut self, niri: &NiriState, filter_workspace: bool) -> Option<WindowSnapshot> {
+        if !niri.ready {
+            return None;
         }
-
-        let active_workspace_per_output: HashMap<_, _> = workspaces
+        let workspaces = &niri.workspaces;
+        let mut pairs: Vec<(&niri_ipc::Window, &niri_ipc::Workspace)> = niri
+            .windows
             .values()
-            .filter(|ws| ws.is_active)
-            .filter_map(|ws| ws.output.as_ref().map(|output| (output.clone(), ws.id)))
-            .collect();
-
-        let mut window_workspace_pairs: Vec<_> = windows
-            .values()
-            .filter_map(|window| {
-                let ws = workspaces.get(&window.workspace_id?)?;
-                if filter_workspace {
-                    let is_active_on_output = ws.output.as_ref().and_then(|output| active_workspace_per_output.get(output)) == Some(&ws.id);
-                    if !is_active_on_output {
-                        return None;
-                    }
-                }
-                Some(WindowWithWorkspace { window, workspace: ws })
+            .filter_map(|w| {
+                let ws = workspaces.get(&w.workspace_id?)?;
+                (!filter_workspace || ws.is_active).then_some((w, ws))
             })
             .collect();
+        let pos_of = |pairs: &[(&niri_ipc::Window, &niri_ipc::Workspace)], id: u64| {
+            pairs.iter().find(|(w, _)| w.id == id).and_then(|(w, _)| w.layout.pos_in_scrolling_layout)
+        };
 
-        let mut position_map: HashMap<u64, (usize, usize)> = HashMap::new();
-
-        for ws_id in window_workspace_pairs.iter().map(|p| p.workspace.id).collect::<BTreeSet<_>>() {
-            let fallback_anchor_win_id = last_focused_per_workspace.get(&ws_id).copied();
-            let fallback_anchor_pos = fallback_anchor_win_id
-                .and_then(|win_id| {
-                    window_workspace_pairs.iter()
-                        .find(|p| p.window.id == win_id)
-                        .and_then(|p| p.window.layout.pos_in_scrolling_layout)
-                })
-                .unwrap_or_else(|| {
-                    window_workspace_pairs.iter()
-                        .filter(|p| p.workspace.id == ws_id)
-                        .filter_map(|p| p.window.layout.pos_in_scrolling_layout)
-                        .max()
-                        .unwrap_or((0, 0))
-                });
-
-            let floating_ids: Vec<u64> = window_workspace_pairs.iter()
-                .filter(|p| p.workspace.id == ws_id && p.window.layout.pos_in_scrolling_layout.is_none())
-                .map(|p| p.window.id)
-                .collect();
-
-            for float_id in floating_ids {
-                let stable_pos = floating_anchors.get(&float_id)
-                    .and_then(|anchor_id| {
-                        window_workspace_pairs.iter()
-                            .find(|p| p.window.id == *anchor_id)
-                            .and_then(|p| p.window.layout.pos_in_scrolling_layout)
-                    });
-
-                let pos = match stable_pos {
+        let mut floating_pos: HashMap<u64, (usize, usize)> = HashMap::new();
+        for ws_id in pairs.iter().map(|(_, ws)| ws.id).collect::<BTreeSet<_>>() {
+            let fallback_id = self.last_focused.get(&ws_id).copied();
+            let fallback_pos = fallback_id.and_then(|id| pos_of(&pairs, id)).unwrap_or_else(|| {
+                pairs.iter().filter(|(_, ws)| ws.id == ws_id).filter_map(|(w, _)| w.layout.pos_in_scrolling_layout).max().unwrap_or((0, 0))
+            });
+            for (w, _) in pairs.iter().filter(|(w, ws)| ws.id == ws_id && w.layout.pos_in_scrolling_layout.is_none()) {
+                let anchored = self.floating_anchors.get(&w.id).and_then(|a| pos_of(&pairs, *a));
+                let pos = match anchored {
                     Some(p) => p,
                     None => {
-                        if let Some(win_id) = fallback_anchor_win_id {
-                            floating_anchors.insert(float_id, win_id);
+                        if let Some(a) = fallback_id {
+                            self.floating_anchors.insert(w.id, a);
                         }
-                        fallback_anchor_pos
+                        fallback_pos
                     }
                 };
-
-                position_map.insert(float_id, (pos.0, pos.1 + 1));
+                floating_pos.insert(w.id, (pos.0, pos.1 + 1));
             }
         }
 
-        window_workspace_pairs.sort_by(|a, b| {
-            a.workspace.idx
-                .cmp(&b.workspace.idx)
-                .then_with(|| {
-                    let a_pos = a.window.layout.pos_in_scrolling_layout.or_else(|| position_map.get(&a.window.id).copied()).unwrap_or((usize::MAX, 0));
-                    let b_pos = b.window.layout.pos_in_scrolling_layout.or_else(|| position_map.get(&b.window.id).copied()).unwrap_or((usize::MAX, 0));
-                    a_pos.cmp(&b_pos)
-                })
-                .then_with(|| a.window.id.cmp(&b.window.id))
-        });
+        let key = |w: &niri_ipc::Window| w.layout.pos_in_scrolling_layout.or_else(|| floating_pos.get(&w.id).copied()).unwrap_or((usize::MAX, 0));
+        pairs.sort_by(|(a, aws), (b, bws)| (&aws.output, aws.idx).cmp(&(&bws.output, bws.idx)).then_with(|| key(a).cmp(&key(b))).then_with(|| a.id.cmp(&b.id)));
 
-        // With no window focused (e.g. an empty workspace or a layer-shell surface has focus),
+        // With no window focused (an empty workspace, or a layer-shell surface has focus),
         // highlight the window niri would focus on the focused workspace.
-        let has_focused = window_workspace_pairs.iter().any(|pair| pair.window.is_focused);
-        let highlight_window = if has_focused {
+        let highlight = if pairs.iter().any(|(w, _)| w.is_focused) {
             None
         } else {
             workspaces.values().find(|ws| ws.is_focused).and_then(|ws| {
                 ws.active_window_id
-                    .or_else(|| last_focused_per_workspace.get(&ws.id).copied())
-                    .or_else(|| window_workspace_pairs.iter().find(|pair| pair.workspace.id == ws.id).map(|pair| pair.window.id))
+                    .or_else(|| self.last_focused.get(&ws.id).copied())
+                    .or_else(|| pairs.iter().find(|(_, pws)| pws.id == ws.id).map(|(w, _)| w.id))
             })
         };
 
-        window_workspace_pairs
-            .into_iter()
-            .map(|pair| {
-                let mut window_copy = pair.window.clone();
-                if !window_copy.is_focused && Some(window_copy.id) == highlight_window {
-                    window_copy.is_focused = true;
-                }
-                WindowInfo {
-                    inner: window_copy,
-                    output_name: pair.workspace.output.clone(),
-                }
-            })
-            .collect()
+        Some(
+            pairs
+                .into_iter()
+                .map(|(w, ws)| {
+                    let mut inner = w.clone();
+                    inner.is_focused |= Some(w.id) == highlight;
+                    WindowInfo { inner, output_name: ws.output.clone() }
+                })
+                .collect(),
+        )
     }
 }
-
 
 pub type WindowSnapshot = Vec<WindowInfo>;
 
@@ -538,3 +257,69 @@ impl Deref for WindowInfo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn ws(id: u64, idx: u8, output: &str, active: bool, focused: bool) -> Value {
+        json!({"id": id, "idx": idx, "name": null, "output": output, "is_urgent": false, "is_active": active, "is_focused": focused, "active_window_id": null})
+    }
+
+    fn win(id: u64, ws: u64, pos: Option<(usize, usize)>, focused: bool) -> Value {
+        json!({"id": id, "title": "t", "app_id": "a", "pid": null, "workspace_id": ws, "is_focused": focused, "is_floating": pos.is_none(),
+               "is_urgent": false, "layout": {"pos_in_scrolling_layout": pos, "tile_size": [100.0, 100.0], "window_size": [100, 100],
+               "tile_pos_in_workspace_view": null, "window_offset_in_tile": [0.0, 0.0]}, "focus_timestamp": null})
+    }
+
+    fn apply(niri: &mut NiriState, history: &mut FocusHistory, ev: Value) {
+        let ev: Event = serde_json::from_value(ev).unwrap();
+        niri.apply(&ev);
+        history.update(niri, &ev);
+    }
+
+    fn ids(snap: &WindowSnapshot) -> Vec<u64> {
+        snap.iter().map(|w| w.id).collect()
+    }
+
+    fn setup() -> (NiriState, FocusHistory) {
+        let (mut niri, mut history) = (NiriState::default(), FocusHistory::default());
+        apply(&mut niri, &mut history, json!({"WorkspacesChanged": {"workspaces": [
+            ws(1, 1, "A", true, true), ws(2, 2, "A", false, false), ws(3, 1, "B", true, false)]}}));
+        apply(&mut niri, &mut history, json!({"WindowsChanged": {"windows": [
+            win(12, 1, Some((2, 1)), false), win(11, 1, Some((1, 1)), true), win(13, 1, Some((1, 2)), false),
+            win(20, 2, Some((1, 1)), false), win(30, 3, Some((1, 1)), false)]}}));
+        (niri, history)
+    }
+
+    #[test]
+    fn orders_by_workspace_then_column_and_filters() {
+        let (niri, mut history) = setup();
+        assert_eq!(ids(&history.snapshot(&niri, false).unwrap()), vec![11, 13, 12, 20, 30]);
+        assert_eq!(ids(&history.snapshot(&niri, true).unwrap()), vec![11, 13, 12, 30]);
+    }
+
+    #[test]
+    fn floating_window_follows_last_focused_tiled_window() {
+        let (mut niri, mut history) = setup();
+        apply(&mut niri, &mut history, json!({"WindowFocusChanged": {"id": 12}}));
+        apply(&mut niri, &mut history, json!({"WindowOpenedOrChanged": {"window": win(14, 1, None, true)}}));
+        let snap = history.snapshot(&niri, true).unwrap();
+        assert_eq!(ids(&snap), vec![11, 13, 12, 14, 30]);
+        apply(&mut niri, &mut history, json!({"WindowFocusChanged": {"id": 11}}));
+        assert_eq!(ids(&history.snapshot(&niri, true).unwrap()), vec![11, 13, 12, 14, 30]);
+    }
+
+    #[test]
+    fn highlights_last_focused_window_of_focused_workspace() {
+        let (mut niri, mut history) = setup();
+        apply(&mut niri, &mut history, json!({"WindowFocusChanged": {"id": 12}}));
+        apply(&mut niri, &mut history, json!({"WindowFocusChanged": {"id": null}}));
+        let snap = history.snapshot(&niri, true).unwrap();
+        assert_eq!(snap.iter().filter(|w| w.is_focused).map(|w| w.id).collect::<Vec<_>>(), vec![12]);
+        apply(&mut niri, &mut history, json!({"WindowClosed": {"id": 12}}));
+        let snap = history.snapshot(&niri, true).unwrap();
+        assert_eq!(snap.iter().filter(|w| w.is_focused).map(|w| w.id).collect::<Vec<_>>(), vec![11]);
+    }
+}

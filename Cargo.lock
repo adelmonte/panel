@@ -946,7 +946,6 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "smithay-client-toolkit",
- "thiserror 2.0.21",
  "tiny-skia",
  "tracing",
  "tracing-subscriber",

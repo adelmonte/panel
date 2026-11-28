@@ -287,7 +287,7 @@ Actions are niri's actions in kebab case, plus a few of the taskbar's own. Commo
 | Window state | `focus-window`, `close-window`, `fullscreen-window`, `toggle-windowed-fullscreen`, `toggle-window-floating` |
 | Size and position | `maximize-column`, `maximize-window-to-edges`, `center-column`, `center-window`, `switch-preset-column-width` |
 | Columns | `consume-window-into-column`, `expel-window-from-column`, `toggle-column-tabbed-display`, `move-column-left`, `move-column-right` |
-| Moving | `move-window-to-workspace-up`, `move-window-to-workspace-down`, `move-window-to-monitor-left`, `move-window-to-monitor-right` |
+| Moving | `move-window-to-workspace-up`, `move-window-to-workspace-down`, `move-window-to-monitor-left`, `move-window-to-monitor-right`, `move-window-to-monitor-up`, `move-window-to-monitor-down` |
 | Taskbar | `toggle-title`, `none` |
 
 Button classes: `focused`, `urgent`, `selected` (multi-select) and `drag-over`, plus any

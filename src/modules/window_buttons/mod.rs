@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tiny_skia::Pixmap;
 
-use self::compositor::{CompositorClient, WindowSnapshot, WindowTracker};
+use self::compositor::{FocusHistory, WindowSnapshot};
 use self::settings::{ButtonAlignment, ClickAction, ModifierKey, MultiSelectAction, Settings, TitleFade, WindowAction};
 use super::{Button, Cx, MenuItem, Module, Msg, PEv, Request};
 use crate::services::pulse::{PulseState, SinkInput};
@@ -96,7 +96,7 @@ pub struct WindowButtons {
     scrolled: NodeId,
     container: NodeId,
     spacer: NodeId,
-    tracker: Option<WindowTracker>,
+    history: FocusHistory,
     buttons: BTreeMap<u64, Btn>,
     previous_snapshot: Option<WindowSnapshot>,
     deferred_snapshot: Option<WindowSnapshot>,
@@ -158,43 +158,7 @@ fn execute_command(command: &str, window_id: u64, app_id: Option<&str>, title: O
 
 fn run_window_action(window_id: u64, action: WindowAction) {
     std::thread::spawn(move || {
-        let c = CompositorClient;
-        let r = match &action {
-            WindowAction::None | WindowAction::Menu | WindowAction::ToggleTitle => return,
-            WindowAction::FocusWindow => c.focus_window(window_id),
-            WindowAction::CloseWindow => c.close_window(window_id),
-            WindowAction::MaximizeColumn => c.maximize_window_column(window_id),
-            WindowAction::MaximizeWindowToEdges => c.maximize_window_to_edges(window_id),
-            WindowAction::CenterColumn => c.center_column(window_id),
-            WindowAction::CenterWindow => c.center_window(window_id),
-            WindowAction::CenterVisibleColumns => c.center_visible_columns(window_id),
-            WindowAction::ExpandColumnToAvailableWidth => c.expand_column_to_available_width(window_id),
-            WindowAction::FullscreenWindow => c.fullscreen_window(window_id),
-            WindowAction::ToggleWindowedFullscreen => c.toggle_windowed_fullscreen(window_id),
-            WindowAction::ToggleWindowFloating => c.toggle_floating(window_id),
-            WindowAction::ConsumeWindowIntoColumn => c.consume_window_into_column(window_id),
-            WindowAction::ExpelWindowFromColumn => c.expel_window_from_column(window_id),
-            WindowAction::ResetWindowHeight => c.reset_window_height(window_id),
-            WindowAction::SwitchPresetColumnWidth => c.switch_preset_column_width(window_id),
-            WindowAction::SwitchPresetWindowHeight => c.switch_preset_window_height(window_id),
-            WindowAction::MoveWindowToWorkspaceDown => c.move_window_to_workspace_down(window_id),
-            WindowAction::MoveWindowToWorkspaceUp => c.move_window_to_workspace_up(window_id),
-            WindowAction::MoveWindowToMonitorLeft => c.move_window_to_monitor_left(window_id),
-            WindowAction::MoveWindowToMonitorRight => c.move_window_to_monitor_right(window_id),
-            WindowAction::ToggleColumnTabbedDisplay => c.toggle_column_tabbed_display(window_id),
-            WindowAction::FocusWorkspacePrevious => c.focus_workspace_previous(window_id),
-            WindowAction::MoveColumnLeft => c.move_column_left(window_id),
-            WindowAction::MoveColumnRight => c.move_column_right(window_id),
-            WindowAction::MoveColumnToFirst => c.move_column_to_first(window_id),
-            WindowAction::MoveColumnToLast => c.move_column_to_last(window_id),
-            WindowAction::MoveWindowDown => c.move_window_down(window_id),
-            WindowAction::MoveWindowUp => c.move_window_up(window_id),
-            WindowAction::MoveWindowDownOrToWorkspaceDown => c.move_window_down_or_to_workspace_down(window_id),
-            WindowAction::MoveWindowUpOrToWorkspaceUp => c.move_window_up_or_to_workspace_up(window_id),
-            WindowAction::MoveColumnLeftOrToMonitorLeft => c.move_column_left_or_to_monitor_left(window_id),
-            WindowAction::MoveColumnRightOrToMonitorRight => c.move_column_right_or_to_monitor_right(window_id),
-        };
-        if let Err(e) = r {
+        if let Err(e) = action.run(window_id) {
             tracing::warn!(%e, id = window_id, ?action, "window action failed");
         }
     });
@@ -202,27 +166,10 @@ fn run_window_action(window_id: u64, action: WindowAction) {
 
 fn run_multi_select_action(window_ids: Vec<u64>, action: MultiSelectAction) {
     std::thread::spawn(move || {
-        let c = CompositorClient;
+        let action = action.window_action();
         for window_id in window_ids {
-            let r = match action {
-                MultiSelectAction::CloseWindows => c.close_window(window_id),
-                MultiSelectAction::MoveToWorkspaceUp => c.move_window_to_workspace_up(window_id),
-                MultiSelectAction::MoveToWorkspaceDown => c.move_window_to_workspace_down(window_id),
-                MultiSelectAction::MoveToMonitorLeft => c.move_window_to_monitor_left(window_id),
-                MultiSelectAction::MoveToMonitorRight => c.move_window_to_monitor_right(window_id),
-                MultiSelectAction::MoveToMonitorUp => c.move_window_to_monitor_up(window_id),
-                MultiSelectAction::MoveToMonitorDown => c.move_window_to_monitor_down(window_id),
-                MultiSelectAction::MoveColumnLeft => c.move_column_left(window_id),
-                MultiSelectAction::MoveColumnRight => c.move_column_right(window_id),
-                MultiSelectAction::ToggleFloating => c.toggle_floating(window_id),
-                MultiSelectAction::FullscreenWindows => c.fullscreen_window(window_id),
-                MultiSelectAction::MaximizeColumns => c.maximize_window_column(window_id),
-                MultiSelectAction::CenterColumns => c.center_column(window_id),
-                MultiSelectAction::ConsumeIntoColumn => c.consume_window_into_column(window_id),
-                MultiSelectAction::ToggleTabbedDisplay => c.toggle_column_tabbed_display(window_id),
-            };
-            if let Err(e) = r {
-                tracing::warn!(%e, id = window_id, "multi-select action failed");
+            if let Err(e) = action.run(window_id) {
+                tracing::warn!(%e, id = window_id, ?action, "multi-select action failed");
             }
         }
     });
@@ -259,7 +206,7 @@ impl WindowButtons {
             scrolled: 0,
             container: 0,
             spacer: 0,
-            tracker: None,
+            history: FocusHistory::default(),
             buttons: BTreeMap::new(),
             previous_snapshot: None,
             deferred_snapshot: None,
@@ -1142,7 +1089,7 @@ impl WindowButtons {
                 let keep_stacked = check_modifier(self.settings.multi_select_modifier());
                 let (tx, id) = (cx.tx.clone(), self.id);
                 std::thread::spawn(move || {
-                    if let Err(e) = CompositorClient.place_windows(&plan, keep_stacked) {
+                    if let Err(e) = compositor::place_windows(&plan, keep_stacked) {
                         tracing::error!("reposition failed: {}", e);
                     }
                     let _ = tx.send(Msg::Module(id, Box::new(DragDone)));
@@ -1280,11 +1227,7 @@ impl Module for WindowButtons {
         let output = cx.output.to_string();
         self.apply_taskbar_sizing(ui, &output);
         self.audio = cx.shared.pulse.clone();
-        let niri = &cx.shared.niri;
-        let mut tracker = WindowTracker::from_state(&niri.windows, &niri.workspaces);
-        let snap = tracker.snapshot(self.settings.only_current_workspace());
-        self.tracker = Some(tracker);
-        if let Some(s) = snap {
+        if let Some(s) = self.history.snapshot(&cx.shared.niri, self.settings.only_current_workspace()) {
             self.handle_window_update(ui, s, cx);
         }
     }
@@ -1301,17 +1244,15 @@ impl Module for WindowButtons {
     fn broadcast(&mut self, ui: &mut Ui, msg: &Msg, cx: &mut Cx) {
         match msg {
             Msg::Niri(ev) => {
-                let filter = self.settings.only_current_workspace();
-                let Some(snap) = self.tracker.get_or_insert_with(WindowTracker::new).process_event(ev, filter) else { return };
+                self.history.update(&cx.shared.niri, ev);
+                let Some(snap) = self.history.snapshot(&cx.shared.niri, self.settings.only_current_workspace()) else { return };
                 if self.press.as_ref().is_some_and(|p| p.dragging) {
                     self.deferred_snapshot = Some(snap);
                     return;
                 }
                 self.handle_window_update(ui, snap, cx);
             }
-            Msg::NiriDisconnected => {
-                self.tracker = Some(WindowTracker::new());
-            }
+            Msg::NiriDisconnected => self.history = FocusHistory::default(),
             Msg::Pulse(st) => {
                 if self.settings.audio_indicator().enabled {
                     self.audio = st.clone();

@@ -264,6 +264,8 @@ pub enum WindowAction {
     MoveWindowToWorkspaceUp,
     MoveWindowToMonitorLeft,
     MoveWindowToMonitorRight,
+    MoveWindowToMonitorUp,
+    MoveWindowToMonitorDown,
     ToggleColumnTabbedDisplay,
     ToggleTitle,
     FocusWorkspacePrevious,
