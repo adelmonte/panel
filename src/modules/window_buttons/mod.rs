@@ -1,4 +1,5 @@
 mod compositor;
+mod modifiers;
 mod settings;
 
 use std::any::Any;
@@ -131,16 +132,7 @@ fn single_line(s: &str, allow_breaks: bool) -> String {
 }
 
 fn check_modifier(modifier: ModifierKey) -> bool {
-    use evdev::Key;
-    let keys: &[Key] = match modifier {
-        ModifierKey::Ctrl => &[Key::KEY_LEFTCTRL, Key::KEY_RIGHTCTRL],
-        ModifierKey::Shift => &[Key::KEY_LEFTSHIFT, Key::KEY_RIGHTSHIFT],
-        ModifierKey::Alt => &[Key::KEY_LEFTALT, Key::KEY_RIGHTALT],
-        ModifierKey::Super => &[Key::KEY_LEFTMETA, Key::KEY_RIGHTMETA],
-    };
-    evdev::enumerate()
-        .filter(|(_, d)| d.supported_keys().is_some_and(|k| k.contains(Key::KEY_LEFTCTRL)))
-        .any(|(_, d)| d.get_key_state().is_ok_and(|st| keys.iter().any(|k| st.contains(*k))))
+    modifiers::is_modifier_pressed(modifier)
 }
 
 fn spawn_command(cmd: String) {
