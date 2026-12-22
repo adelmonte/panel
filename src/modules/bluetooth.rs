@@ -70,6 +70,8 @@ impl Bluetooth {
                 f
             } else if let Some(f) = self.base.cfg_str(&format!("format-{state}")) {
                 f
+            } else if state == "no-controller" {
+                String::new()
             } else if let Some(f) = self.base.cfg_str("format") {
                 f
             } else {

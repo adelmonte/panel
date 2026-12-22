@@ -204,9 +204,9 @@ fn rfkill_loop(out: UpdateTx) {
         let _ = n;
         let ty = buf[4];
         let op = buf[5];
-        let blocked = buf[6] != 0 || buf[7] != 0;
-        // RFKILL_OP_ADD = 0, RFKILL_OP_CHANGE = 2; type 1 = WLAN, 2 = BLUETOOTH.
-        if op == 0 || op == 2 {
+        let blocked = op != 1 && (buf[6] != 0 || buf[7] != 0);
+        // RFKILL_OP_ADD = 0, RFKILL_OP_DEL = 1, RFKILL_OP_CHANGE = 2; type 1 = WLAN, 2 = BLUETOOTH.
+        if op <= 2 {
             let r = match ty {
                 1 => out.send(Box::new(move |st: &mut BtState| st.wlan_rfkill = blocked)),
                 2 => out.send(Box::new(move |st: &mut BtState| st.bt_rfkill = blocked)),

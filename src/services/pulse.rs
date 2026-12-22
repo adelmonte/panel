@@ -128,6 +128,8 @@ fn run(tx: &Sender) -> Result<(), &'static str> {
                     s.borrow_mut().pending += 1;
                     let s2 = s.clone();
                     intro.get_sink_info_by_name(&name, move |r| match r {
+                        // The server's stand-in while there's no output device.
+                        ListResult::Item(i) if i.name.as_deref() == Some("auto_null") => {}
                         ListResult::Item(i) => {
                             let mut sc = s2.borrow_mut();
                             sc.sink = Some(node_from(i.name.as_deref().unwrap_or(""), i.description.as_deref(), i.volume.avg(), i.mute));
@@ -142,6 +144,8 @@ fn run(tx: &Sender) -> Result<(), &'static str> {
                     s.borrow_mut().pending += 1;
                     let s2 = s.clone();
                     intro.get_source_info_by_name(&name, move |r| match r {
+                        // An output's monitor is the default while there's no microphone.
+                        ListResult::Item(i) if i.monitor_of_sink.is_some() => {}
                         ListResult::Item(i) => {
                             s2.borrow_mut().source = Some(node_from(
                                 i.name.as_deref().unwrap_or(""),

@@ -41,6 +41,11 @@ fn read_i64(p: &Path) -> Option<i64> {
     read(p)?.parse().ok()
 }
 
+/// Whether there's a battery in it: an empty bay stays listed, with 0% capacity.
+fn has_cell(p: &Path) -> bool {
+    p.exists() && read(&p.join("present")).as_deref() != Some("0")
+}
+
 fn find_battery(name: Option<&str>) -> Option<PathBuf> {
     if let Some(n) = name {
         return Some(Path::new(PS).join(n));
@@ -50,6 +55,7 @@ fn find_battery(name: Option<&str>) -> Option<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| read(&p.join("type")).as_deref() == Some("Battery") && read(&p.join("scope")).as_deref() != Some("Device"))
+        .filter(|p| has_cell(p))
         .collect();
     v.sort();
     v.into_iter().next()
@@ -237,7 +243,7 @@ fn tooltip(p: &Path, r: &Readings, status: &str, status_text: &str) -> String {
 }
 
 fn snapshot(bat: Option<&str>, adapter: Option<&str>, icons: &Icons) -> Snapshot {
-    let Some(p) = find_battery(bat).filter(|p| p.exists()) else { return Snapshot::default() };
+    let Some(p) = find_battery(bat).filter(|p| has_cell(p)) else { return Snapshot::default() };
     let r = readings(&p);
     let status = read(&p.join("status")).unwrap_or_default();
     let ac = ac_online(adapter);

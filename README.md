@@ -142,7 +142,8 @@ bold on AC power. The tooltip shows:
 * refresh rate, from niri;
 * battery health.
 
-It updates on kernel power-supply and backlight events and on a timer.
+It updates on kernel power-supply and backlight events and on a timer, and is hidden
+while there's no battery.
 
 | Key | Default | |
 |---|---|---|
@@ -307,7 +308,8 @@ The same options as waybar's module.
   `{controller_address}`, `{device_alias}`, `{device_address}`,
   `{device_battery_percentage}`.
 
-Classes: the status (`on`, `off`, `connected`, `disabled`, `no-controller`).
+Classes: the status (`on`, `off`, `connected`, `disabled`, `no-controller`). Hidden
+without a controller, unless `format-no-controller` is set.
 
 ### `network`
 
@@ -323,11 +325,14 @@ The same options as waybar's module.
 * **Bandwidth placeholders:** `{bandwidthUpBits}`, `{bandwidthDownBits}` and
   `{bandwidthTotalBits}`, each also available as `…Bytes` and `…Octets`.
 
-Classes: the state (`wifi`, `ethernet`, `linked`, `disconnected`, `disabled`).
+Classes: the state (`wifi`, `ethernet`, `linked`, `disconnected`, `disabled`). Hidden on
+machines without a network adapter.
 
 ### `wireplumber` / `pulseaudio`
 
 Shows the default sink, or the default source when `"node-type": "Audio/Source"` is set.
+Hidden while there's no such device: the server's dummy output and an output's monitor
+don't count.
 
 | Key | Default | |
 |---|---|---|

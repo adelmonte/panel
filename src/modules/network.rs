@@ -28,6 +28,11 @@ pub struct Network {
     ready: bool,
 }
 
+/// Whether the machine has a network adapter (not lo, a bridge or a tunnel).
+fn has_adapter() -> bool {
+    std::fs::read_dir("/sys/class/net").is_ok_and(|d| d.flatten().any(|e| e.path().join("device").exists()))
+}
+
 impl Network {
     pub fn new(name: &str, cfg: Value, tx: Sender) -> Network {
         let interval = cfg.get("interval").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(60.0);
@@ -151,7 +156,8 @@ impl Network {
         ];
         let text = format(&self.base.format, named.first().map(|n| &n.1), &named);
         self.base.set_markup(ui, &text);
-        self.base.set_visible(ui, !text.is_empty());
+        let absent = self.st.ifindex == -1 && self.st.ifname.is_empty() && !has_adapter();
+        self.base.set_visible(ui, !text.is_empty() && !absent);
         if self.base.tooltip_enabled {
             if tooltip_format.is_empty() {
                 tooltip_format = self.base.cfg_str("tooltip-format").unwrap_or_default();
