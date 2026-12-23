@@ -12,7 +12,7 @@ checkdepends=('ttf-liberation')
 # The repository is private, so the source is a local tarball made with
 #   git archive --prefix=panel-$pkgver/ -o packaging/panel-$pkgver.tar.gz v$pkgver
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('4a97eb0d311af63ae0392653ccf33d43c92e07ee68d9c85c56de6654e9ea51e7')
 options=('!lto')
 
 prepare() {
