@@ -1,6 +1,6 @@
 # Maintainer: adelmonte
 pkgname=panel
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc='A status bar for Wayland compositors, configured like waybar'
 arch=('x86_64')

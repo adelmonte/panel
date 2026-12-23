@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "panel"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "calloop",
  "cosmic-text",
