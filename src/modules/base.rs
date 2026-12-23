@@ -107,11 +107,9 @@ impl LabelBase {
 
     pub fn set_tooltip(&self, ui: &mut Ui, markup: Option<String>) {
         let t = if self.tooltip_enabled { markup.filter(|s| !s.is_empty()) } else { None };
-        let node = ui.node_mut(self.label);
-        if node.tooltip != t {
-            node.tooltip = t;
-            ui.needs_redraw = true;
-        }
+        // An open tooltip picks this up on the next pass of the main loop; the bar itself
+        // looks the same, so it isn't repainted.
+        ui.node_mut(self.label).tooltip = t;
     }
 
     pub fn set_visible(&self, ui: &mut Ui, v: bool) {
@@ -120,6 +118,9 @@ impl LabelBase {
 
     /// Replaces the dynamic classes on the label.
     pub fn set_classes(&mut self, ui: &mut Ui, classes: &[String]) {
+        if self.extra_classes == classes && classes.iter().all(|c| ui.has_class(self.label, c)) {
+            return;
+        }
         for c in std::mem::take(&mut self.extra_classes) {
             if Some(&c) != self.id_class.as_ref() && c != "module" {
                 ui.remove_class(self.label, &c);
@@ -267,5 +268,27 @@ impl LabelBase {
             }
         }
         valid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::style::Engine;
+    use std::rc::Rc;
+
+    #[test]
+    fn only_visible_changes_repaint() {
+        let mut ui = Ui::new(Rc::new(Engine::default()), "window");
+        let mut base = LabelBase::new("network", "network", Value::Null, "{}");
+        let root = ui.root;
+        base.build(&mut ui, root, 1);
+        base.set_classes(&mut ui, &["wifi".into()]);
+        ui.needs_redraw = false;
+        base.set_classes(&mut ui, &["wifi".into()]);
+        base.set_tooltip(&mut ui, Some("61%".into()));
+        assert!(!ui.needs_redraw);
+        base.set_classes(&mut ui, &["ethernet".into()]);
+        assert!(ui.needs_redraw);
     }
 }

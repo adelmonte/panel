@@ -49,6 +49,7 @@ use tiny_skia::Pixmap;
 use crate::css::style::{Engine, ST_HOVER};
 use crate::draw::PxRect;
 use crate::modules::{self, Button, Cx, MenuItem, Module, Msg, PEv, Request, Sender, Shared};
+use crate::services::watch::{self, DirWatch, Waker};
 use crate::text::TextEngine;
 use crate::ui::{NodeId, Ui};
 
@@ -187,6 +188,7 @@ pub struct App {
     pub exit: bool,
     /// Files the watcher thread polls: (path, is the config).
     watch_files: Arc<Mutex<Vec<(PathBuf, bool)>>>,
+    watch_waker: Option<Waker>,
     config_problems: Vec<String>,
     style_problems: Vec<String>,
 }
@@ -303,6 +305,7 @@ impl App {
             visible: true,
             exit: false,
             watch_files: Default::default(),
+            watch_waker: Waker::new().ok(),
             config_problems,
             style_problems: theme.problems,
         };
@@ -336,38 +339,57 @@ impl App {
             files.extend(style_files.into_iter().map(|p| (p, false)));
         }
         if let Ok(mut w) = self.watch_files.lock() {
+            if *w == files {
+                return;
+            }
             *w = files;
+        }
+        if let Some(w) = &self.watch_waker {
+            w.wake();
         }
     }
 
     fn start_file_watcher(&self) {
+        let Some(waker) = self.watch_waker.clone() else { return };
         let shared = self.watch_files.clone();
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("file-watch".into())
             .spawn(move || {
-                let stamp = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-                let current = || shared.lock().map(|f| f.clone()).unwrap_or_default();
-                let mut files = current();
-                let mut last: Vec<_> = files.iter().map(|(p, _)| stamp(p)).collect();
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
-                    let latest = current();
-                    if latest != files {
-                        files = latest;
-                        last = files.iter().map(|(p, _)| stamp(p)).collect();
-                        continue;
-                    }
-                    let now: Vec<_> = files.iter().map(|(p, _)| stamp(p)).collect();
-                    if now == last {
-                        continue;
-                    }
-                    let config_changed = files.iter().zip(now.iter().zip(&last)).any(|((_, is_cfg), (n, l))| *is_cfg && n != l);
-                    last = now;
-                    std::thread::sleep(Duration::from_millis(100));
-                    let msg = if config_changed { Msg::Reload } else { Msg::StyleChanged };
-                    if tx.send(msg).is_err() {
-                        return;
+                    let files = shared.lock().map(|f| f.clone()).unwrap_or_default();
+                    // Watch the files behind symlinks too, since those are what gets written.
+                    let real: Vec<_> = files.iter().map(|(p, _)| p.canonicalize().unwrap_or_else(|_| p.clone())).collect();
+                    let stamp = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                    let stamps = || files.iter().map(|(p, _)| stamp(p)).collect::<Vec<_>>();
+                    let dirs = match DirWatch::new(files.iter().map(|(p, _)| p.as_path()).chain(real.iter().map(PathBuf::as_path))) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::warn!(%e, "config changes are not noticed");
+                            return;
+                        }
+                    };
+                    let mut last = stamps();
+                    loop {
+                        let woken = watch::wait(&waker, Some(dirs.fd()), -1);
+                        if woken.waker {
+                            break;
+                        }
+                        dirs.read();
+                        if stamps() == last {
+                            continue;
+                        }
+                        // Let an editor finish writing.
+                        std::thread::sleep(Duration::from_millis(100));
+                        dirs.read();
+                        let now = stamps();
+                        let config_changed =
+                            files.iter().zip(now.iter().zip(&last)).any(|((_, is_cfg), (n, l))| *is_cfg && n != l);
+                        last = now;
+                        let msg = if config_changed { Msg::Reload } else { Msg::StyleChanged };
+                        if tx.send(msg).is_err() {
+                            return;
+                        }
                     }
                 }
             })

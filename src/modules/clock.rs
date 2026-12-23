@@ -1,16 +1,14 @@
-use std::time::Duration;
+use std::any::Any;
 
 use jiff::tz::TimeZone;
 use jiff::ZonedDateTime as Zoned;
 use serde_json::Value;
 
 use super::base::LabelBase;
-use super::{Cx, Module, Msg, PEv};
+use super::{Cx, Module, Msg, PEv, Sender};
 use crate::markup::escape;
+use crate::services::watch::{self, WallTimer, Waker};
 use crate::ui::{NodeId, Ui};
-
-const T_TICK: u64 = 1;
-const MAX_WAIT_MS: u64 = 5000;
 
 /// `clock`: waybar-style `{:%strftime}` formats with an optional time zone. When
 /// `active-app-id` is set, the label gets the `active` class while a window with that
@@ -22,6 +20,8 @@ pub struct Clock {
     interval: u64,
     active_app_id: Option<String>,
     active: bool,
+    tx: Sender,
+    waker: Option<Waker>,
 }
 
 /// Expands `{:fmt}` (strftime) and `{}` (default `%H:%M`) in a waybar clock format.
@@ -55,7 +55,7 @@ pub fn render(format: &str, now: &Zoned) -> String {
 }
 
 impl Clock {
-    pub fn new(name: &str, cfg: Value) -> Clock {
+    pub fn new(name: &str, cfg: Value, tx: Sender) -> Clock {
         let base = LabelBase::new(name, "clock", cfg, "{:%H:%M}");
         let tz = base
             .cfg
@@ -66,7 +66,7 @@ impl Clock {
             .unwrap_or_else(TimeZone::system);
         let interval = base.cfg.get("interval").and_then(Value::as_u64).unwrap_or(60).max(1);
         let active_app_id = base.cfg.get("active-app-id").and_then(Value::as_str).map(str::to_string);
-        Clock { id: super::next_id(), base, tz, interval, active_app_id, active: false }
+        Clock { id: super::next_id(), base, tz, interval, active_app_id, active: false, tx, waker: Waker::new().ok() }
     }
 
     fn update(&mut self, ui: &mut Ui, cx: &mut Cx) {
@@ -85,12 +85,30 @@ impl Clock {
                 }
             }
         }
-        let secs = now.timestamp().as_second().rem_euclid(self.interval as i64) as u64;
-        let ms = now.timestamp().subsec_millisecond().max(0) as u64;
-        // Timers do not advance during suspend, so wake at least every few seconds to
-        // catch up with the wall clock after a resume. Unchanged text is not redrawn.
-        let wait = (self.interval * 1000).saturating_sub(secs * 1000 + ms).clamp(50, MAX_WAIT_MS);
-        cx.timer(T_TICK, Duration::from_millis(wait + 5));
+    }
+
+    /// Sends a tick at every multiple of `interval`, after a resume and when the clock is set.
+    fn start(&self) {
+        let Some(waker) = self.waker.clone() else { return };
+        let (tx, id, interval) = (self.tx.clone(), self.id, self.interval.min(i32::MAX as u64) as i64);
+        std::thread::Builder::new()
+            .name("clock".into())
+            .spawn(move || {
+                let timer = match WallTimer::new() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!(%e, "clock: no timer");
+                        return;
+                    }
+                };
+                while !waker.is_stopped() {
+                    timer.set((Zoned::now().timestamp().as_second().div_euclid(interval) + 1) * interval);
+                    if watch::wait(&waker, Some(timer.fd()), -1).fd && tx.send(Msg::Module(id, Box::new(()))).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok();
     }
 }
 
@@ -102,9 +120,10 @@ impl Module for Clock {
     fn build(&mut self, ui: &mut Ui, parent: NodeId, cx: &mut Cx) {
         self.base.build(ui, parent, cx.module as u32 + 1);
         self.update(ui, cx);
+        self.start();
     }
 
-    fn timer(&mut self, ui: &mut Ui, _token: u64, cx: &mut Cx) {
+    fn message(&mut self, ui: &mut Ui, _msg: Box<dyn Any + Send>, cx: &mut Cx) {
         self.update(ui, cx);
     }
 
@@ -123,6 +142,12 @@ impl Module for Clock {
     fn pointer(&mut self, ui: &mut Ui, _hit: Option<NodeId>, ev: &PEv, cx: &mut Cx) {
         if self.base.handle_pointer(ui, ev, cx).is_some() {
             self.update(ui, cx);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(w) = &self.waker {
+            w.stop();
         }
     }
 }

@@ -99,7 +99,7 @@ impl Network {
         let mut tooltip_format = String::new();
         if !self.base.alt {
             let state = self.network_state(cx).to_string();
-            if !self.state.is_empty() {
+            if !self.state.is_empty() && self.state != state {
                 ui.remove_class(self.base.label, &self.state.clone());
             }
             let pick = |prefix: &str| -> Option<String> {

@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,6 +9,7 @@ use super::base::LabelBase;
 use super::{Cx, Module, Msg, PEv, Sender};
 use crate::format::{format, Arg};
 use crate::markup::escape;
+use crate::services::watch::{self, Waker};
 use crate::ui::{NodeId, Ui};
 
 const PS: &str = "/sys/class/power_supply";
@@ -21,7 +21,7 @@ pub struct Battery {
     id: u64,
     base: LabelBase,
     tx: Sender,
-    wake: Option<mpsc::Sender<()>>,
+    waker: Option<Waker>,
 }
 
 #[derive(Default, Clone)]
@@ -284,41 +284,30 @@ fn uevent_socket() -> Option<i32> {
     }
 }
 
-/// Blocks until a power_supply or backlight uevent arrives or `timeout` passes.
-/// Returns false once the module is gone.
-fn wait_uevent(fd: Option<i32>, timeout: Duration, wake: &mpsc::Receiver<()>) -> bool {
+/// Blocks until a power_supply or backlight uevent arrives, `waker` is used or `timeout`
+/// passes. Returns false once the module is gone.
+fn wait_uevent(fd: Option<i32>, timeout: Duration, waker: &Waker) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0u8; 8192];
     loop {
-        match wake.try_recv() {
-            Ok(()) => return true,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return true;
+            return !waker.is_stopped();
         }
-        let slice = left.min(Duration::from_millis(250));
-        let Some(fd) = fd else {
-            std::thread::sleep(slice);
-            continue;
-        };
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let r = unsafe { libc::poll(&mut pfd, 1, slice.as_millis() as i32) };
-        if r > 0 {
-            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
-            if n > 0 {
-                let msg = &buf[..n as usize];
-                let hit = msg.split(|b| *b == 0).any(|f| f == b"SUBSYSTEM=power_supply" || f == b"SUBSYSTEM=backlight");
-                if hit {
-                    std::thread::sleep(Duration::from_millis(150));
-                    let mut drain = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                    while unsafe { libc::poll(&mut drain, 1, 0) } > 0 {
-                        unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
-                    }
-                    return true;
-                }
+        let ms = left.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+        let woken = watch::wait(waker, fd, ms);
+        if woken.waker {
+            return !waker.is_stopped();
+        }
+        let Some(fd) = fd.filter(|_| woken.fd) else { continue };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) };
+        if n > 0 {
+            let msg = &buf[..n as usize];
+            let hit = msg.split(|b| *b == 0).any(|f| f == b"SUBSYSTEM=power_supply" || f == b"SUBSYSTEM=backlight");
+            if hit {
+                std::thread::sleep(Duration::from_millis(150));
+                while unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+                return true;
             }
         }
     }
@@ -327,7 +316,7 @@ fn wait_uevent(fd: Option<i32>, timeout: Duration, wake: &mpsc::Receiver<()>) ->
 impl Battery {
     pub fn new(name: &str, cfg: Value, tx: Sender) -> Battery {
         let base = LabelBase::new(name, "battery", cfg, "<span weight='{weight}' foreground='{color}'>{capacity}%\u{2009}{icon}</span>");
-        Battery { id: super::next_id(), base, tx, wake: None }
+        Battery { id: super::next_id(), base, tx, waker: Waker::new().ok() }
     }
 
     fn icons(&self) -> Icons {
@@ -341,8 +330,7 @@ impl Battery {
         let adapter = self.base.cfg.get("adapter").and_then(Value::as_str).map(str::to_string);
         let interval = Duration::from_secs(self.base.cfg.get("interval").and_then(Value::as_u64).unwrap_or(30).max(1));
         let icons = self.icons();
-        let (wtx, wrx) = mpsc::channel();
-        self.wake = Some(wtx);
+        let Some(waker) = self.waker.clone() else { return };
         let tx = self.tx.clone();
         let id = self.id;
         std::thread::Builder::new()
@@ -354,7 +342,7 @@ impl Battery {
                     if tx.send(Msg::Module(id, Box::new(snap))).is_err() {
                         break;
                     }
-                    if !wait_uevent(fd, interval, &wrx) {
+                    if !wait_uevent(fd, interval, &waker) {
                         break;
                     }
                 }
@@ -366,8 +354,8 @@ impl Battery {
     }
 
     fn refresh(&self) {
-        if let Some(w) = &self.wake {
-            let _ = w.send(());
+        if let Some(w) = &self.waker {
+            w.wake();
         }
     }
 
@@ -440,7 +428,9 @@ impl Module for Battery {
     }
 
     fn shutdown(&mut self) {
-        self.wake = None;
+        if let Some(w) = &self.waker {
+            w.stop();
+        }
     }
 }
 

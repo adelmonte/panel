@@ -195,7 +195,7 @@ pub fn create(name: &str, cfg: &Value, tx: &Sender) -> Option<Box<dyn Module>> {
         k if k.starts_with("custom/") => Box::new(custom::Custom::new(name, cfg, tx.clone())),
         "niri/workspaces" | "cffi/niri_workspaces" => Box::new(workspaces::Workspaces::new(cfg)),
         "niri/window-buttons" | "cffi/niri_window_buttons" => Box::new(window_buttons::WindowButtons::new(cfg)),
-        "clock" => Box::new(clock::Clock::new(name, cfg)),
+        "clock" => Box::new(clock::Clock::new(name, cfg, tx.clone())),
         "battery" => Box::new(battery::Battery::new(name, cfg, tx.clone())),
         "weather" => Box::new(weather::Weather::new(name, cfg, tx.clone())),
         "mpris" => Box::new(mpris::Mpris::new(name, cfg, tx.clone())),
