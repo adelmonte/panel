@@ -35,6 +35,55 @@ impl R {
     }
 }
 
+/// A rectangle of whole device pixels, `x1` and `y1` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PxRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl PxRect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> PxRect {
+        PxRect { x0: x, y0: y, x1: x + w, y1: y + h }
+    }
+    /// The smallest pixel rectangle holding `r` grown by `by` on every side.
+    pub fn around(r: R, by: f32) -> PxRect {
+        PxRect {
+            x0: (r.x - by).floor() as i32,
+            y0: (r.y - by).floor() as i32,
+            x1: (r.x + r.w + by).ceil() as i32,
+            y1: (r.y + r.h + by).ceil() as i32,
+        }
+    }
+    pub fn w(&self) -> i32 {
+        self.x1 - self.x0
+    }
+    pub fn h(&self) -> i32 {
+        self.y1 - self.y0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    pub fn intersect(&self, o: &PxRect) -> PxRect {
+        PxRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    pub fn intersects(&self, o: &PxRect) -> bool {
+        !self.intersect(o).is_empty()
+    }
+    /// The smallest rectangle holding both; an empty one adds nothing.
+    pub fn union(&self, o: &PxRect) -> PxRect {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
+        PxRect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+}
+
 /// Radii order: top-left, top-right, bottom-right, bottom-left.
 pub fn rounded_rect(r: R, radii: [f32; 4]) -> Option<Path> {
     let max = (r.w.min(r.h) / 2.0).max(0.0);
@@ -208,8 +257,7 @@ fn draw_blurred_shape(
     }
 }
 
-pub fn draw_box_shadows(target: &mut Pixmap, style: &Style, shadows: &[Shadow], border_box: R, s: f32, inset: bool) {
-    let r = border_box.scale(s);
+pub fn draw_box_shadows(target: &mut Pixmap, style: &Style, shadows: &[Shadow], r: R, s: f32, inset: bool) {
     let radii = resolve_radii(style, r, s);
     // Painted in reverse so the first shadow ends up on top.
     for sh in shadows.iter().rev().filter(|x| x.inset == inset) {
@@ -300,8 +348,19 @@ fn gradient_shader(g: &Gradient, area: R) -> Option<Shader<'static>> {
     )
 }
 
-pub fn draw_background(target: &mut Pixmap, style: &Style, bg_color: Rgba, border_box: R, s: f32) {
-    let r = border_box.scale(s);
+/// A tile edge on whole pixels, as `fill_rect` drops columns of fractional ones. Edges at or past the
+/// ends of the filled range `lo..hi` cover its last pixels, which the clip then shapes.
+fn snap(v: f32, lo: f32, hi: f32) -> f32 {
+    if v <= lo + 0.01 {
+        lo.floor()
+    } else if v >= hi - 0.01 {
+        hi.ceil()
+    } else {
+        (v + 0.5).floor()
+    }
+}
+
+pub fn draw_background(target: &mut Pixmap, style: &Style, bg_color: Rgba, r: R, s: f32) {
     let radii = resolve_radii(style, r, s);
     let Some(clip_path) = rounded_rect(r, radii) else { return };
     if bg_color.a > 0.0 {
@@ -362,7 +421,12 @@ pub fn draw_background(target: &mut Pixmap, style: &Style, bg_color: Rgba, borde
         for &x in &xs {
             for &y in &ys {
                 let tile = R::new(x, y, tw, th);
-                if let (Some(rect), Some(shader)) = (tile.sk(), gradient_shader(g, tile)) {
+                let area = R::new(snap(x, r.x, r.x + r.w), snap(y, r.y, r.y + r.h), 0.0, 0.0);
+                let area = R { w: snap(x + tw, r.x, r.x + r.w) - area.x, h: snap(y + th, r.y, r.y + r.h) - area.y, ..area };
+                if area.w <= 0.0 || area.h <= 0.0 {
+                    continue;
+                }
+                if let (Some(rect), Some(shader)) = (area.sk(), gradient_shader(g, tile)) {
                     paint.shader = shader;
                     target.fill_rect(rect, &paint, Transform::identity(), clip.as_ref());
                 }
@@ -371,12 +435,11 @@ pub fn draw_background(target: &mut Pixmap, style: &Style, bg_color: Rgba, borde
     }
 }
 
-pub fn draw_border(target: &mut Pixmap, style: &Style, border_box: R, s: f32) {
+pub fn draw_border(target: &mut Pixmap, style: &Style, r: R, s: f32) {
     let b = style.border();
     if b.iter().all(|v| *v <= 0.0) {
         return;
     }
-    let r = border_box.scale(s);
     let radii = resolve_radii(style, r, s);
     let bs = b.map(|v| v * s);
     let inner = r.inset(bs[0], bs[1], bs[2], bs[3]);

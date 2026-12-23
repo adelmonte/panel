@@ -47,6 +47,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::
 use tiny_skia::Pixmap;
 
 use crate::css::style::{Engine, ST_HOVER};
+use crate::draw::PxRect;
 use crate::modules::{self, Button, Cx, MenuItem, Module, Msg, PEv, Request, Sender, Shared};
 use crate::text::TextEngine;
 use crate::ui::{NodeId, Ui};
@@ -1187,14 +1188,14 @@ fn render_surface(surface: &wl_surface::WlSurface, surf: &mut Surf, ui: &mut Ui,
     }
     let now = Instant::now();
     let (pw, ph) = surf.buffer_size();
-    let Some(mut pm) = Pixmap::new(pw, ph) else { return };
-    ui.paint(&mut pm, te, now);
+    let damage = ui.repaint(pw, ph, te, now);
     let animating = ui.animating(now);
-    present(surface, surf, &pm, pool, qh);
+    let Some(pm) = ui.canvas() else { return };
+    present(surface, surf, pm, &damage, pool, qh);
     surf.dirty = animating;
 }
 
-fn present(surface: &wl_surface::WlSurface, surf: &mut Surf, pm: &Pixmap, pool: &mut SlotPool, qh: &QueueHandle<App>) {
+fn present(surface: &wl_surface::WlSurface, surf: &mut Surf, pm: &Pixmap, damage: &[PxRect], pool: &mut SlotPool, qh: &QueueHandle<App>) {
     let (pw, ph) = (pm.width(), pm.height());
     let Ok((buffer, canvas)) = pool.create_buffer(pw as i32, ph as i32, pw as i32 * 4, wl_shm::Format::Argb8888) else { return };
     for (dst, src) in canvas.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
@@ -1203,7 +1204,9 @@ fn present(surface: &wl_surface::WlSurface, surf: &mut Surf, pm: &Pixmap, pool: 
         dst[2] = src[0];
         dst[3] = src[3];
     }
-    surface.damage_buffer(0, 0, pw as i32, ph as i32);
+    for d in damage {
+        surface.damage_buffer(d.x0, d.y0, d.w(), d.h());
+    }
     surface.frame(qh, surface.clone());
     if buffer.attach_to(surface).is_err() {
         return;

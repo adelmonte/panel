@@ -365,10 +365,7 @@ impl WindowButtons {
             ui.set_size_request(b.node, width as f32, -1.0);
             if s.truncate_titles() {
                 let max_chars = ((width - s.icon_size() - s.icon_spacing() - 16) / 8).max(0);
-                if let Some(l) = ui.label_mut(b.title_label) {
-                    l.max_width_chars = Some(max_chars);
-                }
-                ui.relayout();
+                ui.set_max_width_chars(b.title_label, Some(max_chars));
                 ui.set_visible(b.title_label, max_chars != 0);
             } else {
                 ui.set_visible(b.title_label, true);
@@ -387,9 +384,7 @@ impl WindowButtons {
             ui.set_text(b.title_label, &text);
         } else {
             ui.set_visible(b.title_label, false);
-            if let Some(l) = ui.label_mut(b.title_label) {
-                l.max_width_chars = None;
-            }
+            ui.set_max_width_chars(b.title_label, None);
         }
         let w = if b.full_width > 0 { b.full_width } else { ui.alloc(b.node).w as i32 };
         self.resize_for_width(ui, wid, w);
@@ -972,7 +967,7 @@ impl WindowButtons {
         };
         if let Some(mut composite) = Pixmap::new(((a.w * group_len as f32) * s).ceil().max(1.0) as u32, (a.h * s).ceil().max(1.0) as u32) {
             for (i, m) in members.iter().enumerate() {
-                if let Some(pm) = ui.snapshot(*m, cx.te, cx.now) {
+                if let Some(pm) = ui.snapshot(*m, cx.now) {
                     composite.draw_pixmap(
                         ((i as f32 * a.w) * s).round() as i32,
                         0,
