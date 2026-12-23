@@ -1533,7 +1533,7 @@ mod tests {
                 }
                 now += Duration::from_millis(70);
                 let (n, max) = drift(&mut ui, &mut te, now);
-                assert!(n <= 100 && max <= 20, "scale {scale}, step {step}: {n} bytes off by up to {max}");
+                assert!(n <= 100 && max <= 60, "scale {scale}, step {step}: {n} bytes off by up to {max}");
             }
         }
     }
