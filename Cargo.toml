@@ -2,6 +2,7 @@
 name = "panel"
 version = "0.1.3"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 # 1.7.0 keeps idle threads that wake every 500 ms (used by zbus)
